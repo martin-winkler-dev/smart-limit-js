@@ -704,6 +704,43 @@ describe('createLimiter', () => {
         ]);
     });
 
+    it('a probe whose exponential backoff exceeds maxWaitMs is released with its last error as cause; the waiting job without', async () => {
+        const { clock, limiter, started, outcomes } = setup({
+            jobs: 2,
+            concurrency: 2,
+            maxWaitMs: 10_000,
+            processJob: async (job, { attempt }) => {
+                started.push([job.id, clock.now()]);
+                await sleep(clock, 100);
+                return { ok: false, error: { type: 'backoff_global', message: `timeout ${attempt}` } };
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(result).toEqual({
+            ok: true,
+            data: { done: 0, failed: 0, released: 2, stoppedBy: 'max_wait_exceeded' },
+        });
+        // Job 2 failed in the same wave and waits; only job 1 probes until the next backoff exceeds maxWaitMs.
+        expect(started.filter(([id]) => id === 2)).toHaveLength(1);
+        const lastProbe = started.filter(([id]) => id === 1).length;
+        expect(lastProbe).toBeGreaterThan(2);
+        // Halt flushes waiting job 2 first, then settles probe.
+        expect(outcomes).toEqual([
+            [2, { ok: false, status: 'released', error: { code: 'MAX_WAIT_EXCEEDED', message: expect.any(String) } }],
+            [
+                1,
+                {
+                    ok: false,
+                    status: 'released',
+                    error: expect.objectContaining({
+                        code: 'MAX_WAIT_EXCEEDED',
+                        cause: { type: 'backoff_global', message: `timeout ${lastProbe}` },
+                    }),
+                },
+            ],
+        ]);
+    });
+
     it('fails a job that can never fit and continues with the others', async () => {
         const { clock, limiter, done } = setup({
             buckets: [createTPM(100)],

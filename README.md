@@ -136,7 +136,7 @@ type JobError = {
 
 | Error `type` | Limiter Action | Semantics & Usage |
 |---|---|---|
-| `backoff_global` | Global lock & single probe | Locks all concurrency slots for `retryAfterMs` (used as given if `> 0`; else exponential backoff with a 1_000 ms floor, even if `retryDelayMs: 0`). Concurrent failures from the same in-flight wave only extend `lockUntil` if `retryAfterMs` is longer; stale failures from before an unlock re-queue without re-locking. Dispatches one probe job (`queue[0]`); only `ok: true` unlocks slots. Bounded by `maxWaitMs` (does not consume `maxRetries`). Intended exclusively for provider outages or rate limits (429, 503, network drop). |
+| `backoff_global` | Global lock & single probe | Locks all concurrency slots for `retryAfterMs` (used as given if `> 0`; else exponential backoff with a 1_000 ms floor, even if `retryDelayMs: 0`). Concurrent failures from the same in-flight wave only extend `lockUntil` if `retryAfterMs` is longer; stale failures from before an unlock re-queue without re-locking. Dispatches one probe job (`queue[0]`); only `ok: true` unlocks slots. Bounded by `maxWaitMs` (does not consume `maxRetries`). Intended exclusively for provider outages or rate limits (429, 503, network drop, attempt timeout). |
 | `retry_backoff` | Isolated delayed retry | Retries only that job after `retryAfterMs` (or exponential backoff; immediate if `retryDelayMs: 0`), up to `maxRetries`. Fails with `MAX_WAIT_EXCEEDED` if a single delay or the cumulative backoff delay of the job exceeds `maxWaitMs`. Other slots continue running. |
 | `retry_immediate` | Isolated immediate retry | Retries only that job immediately (`retryAt = 0`), up to `maxRetries`, without advancing its backoff exponent. Other slots continue running. |
 | `fatal` | Permanent failure | No retry. Job settles immediately; `onJobDone` receives `{ ok: false, status: 'failed', error }`. |
@@ -164,9 +164,9 @@ function classifyError(err: any, signal: AbortSignal): JobError {
         return { type: 'retry_immediate', message };
     }
 
-    // timeoutMs triggered: isolate slow request; retry alone
+    // timeoutMs triggered: no response from provider; pause all slots behind a single probe
     if (signal.reason?.name === 'TimeoutError') {
-        return { type: 'retry_backoff', message: 'timed out' };
+        return { type: 'backoff_global', message: 'timed out' };
     }
 
     // Rate-limited or overloaded provider: no tokens consumed; pause all slots, respect Retry-After
@@ -182,6 +182,11 @@ function classifyError(err: any, signal: AbortSignal): JobError {
     // Network disconnection: request never reached provider; 0 tokens consumed; pause all slots
     if (['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH'].includes(err?.code)) {
         return { type: 'backoff_global', message, usage: { tokens: 0 } };
+    }
+
+    // Transient per-request error (request timeout, conflict, too early): retry alone
+    if ([408, 409, 425].includes(err?.status)) {
+        return { type: 'retry_backoff', message };
     }
 
     // Client-side / validation error (bad payload, auth failure): fail immediately
@@ -200,10 +205,10 @@ function classifyError(err: any, signal: AbortSignal): JobError {
 ```
 
 - **Map infrastructure outages to `backoff_global`:** Network loss, upstream gateway errors (502, 503, 504), and 429 rate limits must return `backoff_global`. Misclassifying them as `retry_backoff` causes the limiter to cycle through jobs individually, burning through retries during an outage instead of holding all slots in a single backoff.
-- **Avoid `backoff_global` for single-job errors:** Only a successful probe (`ok: true`) clears a global lock. Returning `backoff_global` for an unrecoverable request error locks all slots until `maxWaitMs` expires, releasing all jobs.
-- **Timeouts as `retry_backoff`:** A timeout is usually an isolated slow call. Treating timeouts as `retry_backoff` lets other slots proceed. If an outage hangs all calls, each timed-out probe consumes a retry, and the lock expires once `maxWaitMs` elapses.
+- **Map attempt timeouts to `backoff_global`:** Receiving no response before the per-attempt timeout elapses signals an outage, just like 429, 503, or a network drop. Mapped to `retry_backoff`, every job retries independently against the slow or hanging service, keeping its slot busy and burning through `maxRetries`. Mapped to `backoff_global`, all slots wait behind a single probe, `maxRetries` is not consumed, and `maxWaitMs` bounds the lock. Keep single-request errors scoped to that job: transient errors (408, 409, 425) stay `retry_backoff`, and permanent client errors (such as invalid input) return `fatal`.
+- **Avoid `backoff_global` for single-job errors:** Only a successful probe (`ok: true`) clears a global lock. Returning `backoff_global` for a request that fails deterministically keeps all slots locked until `maxWaitMs` is exceeded, then halts the run and releases all jobs. For timeouts, set the per-attempt timeout well above the slowest expected request so one slow or oversized request does not lock the run.
 - **Disable SDK retries:** Client SDKs should be configured with `maxRetries: 0` so the limiter controls every attempt, sliding window reservation, and timeout.
-- **Timeout mapping:** When `timeoutMs` triggers, throwing or returning `fatal` automatically maps to `retry_backoff` with code `TIMEOUT` (retaining any reported `usage`). Explicit `ok: true` or non-fatal error returns take precedence.
+- **Timeout mapping:** When the limiter's `timeoutMs` triggers, throwing or returning `fatal` automatically maps to `retry_backoff` with code `TIMEOUT` (retaining any reported `usage`). Explicit `ok: true` or non-fatal error returns take precedence, so `processJob` can catch the `TimeoutError` from `signal` and return `backoff_global` to treat the timeout as an outage.
 
 #### Usage of Failed Attempts
 
