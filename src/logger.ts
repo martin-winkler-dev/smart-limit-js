@@ -19,7 +19,7 @@ export type Logger = {
 // --- 2. Exported Functions
 // -------------------------------------------------------------------
 
-/** Wraps user log callback into safe logger; swallows subscriber errors. */
+/** Wraps `onLog` callback in safe logger; swallows throws and rejections. */
 export function createLogger(onLog: ((entry: LogEntry) => void) | undefined): Logger {
     function write(level: LogLevel, message: string, code: LimiterErrorCode | undefined, data: unknown): void {
         if (typeof onLog !== 'function') {

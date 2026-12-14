@@ -21,26 +21,26 @@ import { callSafely, isFiniteNonNegative, isObject } from './util.js';
 /** Settled usage in sliding window. */
 type Booking = { at: number; amount: number };
 
-/** Handle of unsettled attempt; counts toward window until settled. */
+/** Unsettled attempt handle; counts toward window until settled. */
 type Reservation = { amount: number; isOpen: boolean };
 
-/** Change subscribers of a bucket. */
+/** Bucket change subscribers. */
 type Listeners = { subscribe: (onChange: () => void) => () => void; notify: () => void; rotate: () => void };
 
-/** Normalized configuration for sliding window bucket. */
+/** Normalized sliding window configuration. */
 type SlidingWindowConfig = { unit: string; limit: number; windowMs: number; used: PriorUsage };
 
-/** Computes delay after which a `WAIT_FOR_CHANGE` answer changes without notification. */
+/** Computes delay until `WAIT_FOR_CHANGE` clears without notification. */
 type RecheckHint = (cost: Cost, now: number) => number;
 
 /**
  * **Wait across buckets.**
  *
  * - `waitMs`: longest timed wait
- * - `waitForChange`: some bucket awaits change notification
- * - `recheckMs`: delay until next timed re-check; equals `waitMs` unless waiting for change, then delay until all
- *   `WAIT_FOR_CHANGE` buckets can change without notification (`Infinity` if any requires notification); not counted
- *   toward `maxWaitMs`
+ * - `waitForChange`: any bucket awaits change notification
+ * - `recheckMs`: next timed re-check delay; equals `waitMs`, or under `waitForChange`, max delay until
+ *   `WAIT_FOR_CHANGE` buckets clear without notification (`Infinity` if any needs notification); excluded from
+ *   `maxWaitMs`
  */
 export type BucketWait = { waitMs: number; waitForChange: boolean; recheckMs: number };
 
@@ -51,16 +51,16 @@ export type BucketReservationResult = { reserved: true; reservations: unknown[] 
 // --- 2. Constants
 // -------------------------------------------------------------------
 
-/** Signal for `getWaitMs` indicating block until bucket `subscribe` reports change. */
+/** `getWaitMs` sentinel: wait until `subscribe` notifies of change. */
 export const WAIT_FOR_CHANGE = -1;
 
 const HOOK_NAMES = ['getWaitMs', 'reserve', 'settle', 'subscribe'] as const;
 
 /**
- * **Re-check hints of built-in buckets**: read by `checkBuckets` after a `WAIT_FOR_CHANGE` answer.
+ * **Re-check hints for built-in buckets**: read by `checkBuckets` on `WAIT_FOR_CHANGE`.
  *
- * - sliding window: settled bookings expire without notification while in-flight ones still block
- * - buckets without hint change only with notification
+ * - sliding window: settled bookings expire without notification while in-flight ones stay
+ * - buckets without hint only change on notification
  */
 const recheckHints = new WeakMap<Bucket, RecheckHint>();
 
@@ -71,11 +71,7 @@ const MS_PER_DAY = 86_400_000;
 // --- 3. Exported Functions
 // -------------------------------------------------------------------
 
-/**
- * **Creates bucket from hook definitions**: missing hooks default to "fits" and "nothing to do".
- *
- * - non-object `hooks` or non-function hook properties return a bucket with `configError` instead of throwing
- */
+/** Creates bucket from hooks; omitted hooks allow immediately and no-op, invalid hooks set `configError`. */
 export function createBucket<R = undefined>(hooks: BucketHooks<R> = {}): Bucket {
     // Reading hooks can throw (getter, revoked Proxy).
     const problem = callSafely(() => findHookProblem(hooks));
@@ -102,11 +98,11 @@ export function createBucket<R = undefined>(hooks: BucketHooks<R> = {}): Bucket 
 }
 
 /**
- * **Limits concurrent attempts across limiters**: announces freed slots via round-robin notifications.
+ * **Concurrency bucket**: caps in-flight attempts across limiters at `limit`.
  *
- * - caps in-flight attempts at `limit`
- * - notifies subscribers when slot frees; next subscriber goes first after each reservation
- * - not strictly FIFO: under continuous contention later limiters may claim freed slot
+ * - notifies subscribers when slot frees; rotates starting subscriber after each reservation
+ * - not strictly FIFO: under continuous contention later limiters may claim freed slots
+ * - invalid `limit` returns bucket with `configError`
  */
 export function createConcurrencyBucket(limit: number): Bucket {
     if (!(Number.isInteger(limit) && limit >= 1)) {
@@ -140,18 +136,14 @@ export function createConcurrencyBucket(limit: number): Bucket {
 }
 
 /**
- * **Sliding window rate limiter bucket**: bounds usage to `limit` units within rolling `perMs` duration.
+ * **Sliding window bucket**: caps usage to `limit` units within rolling `perMs` window.
  *
- * - tracks timestamped settled usage within rolling window
- * - unsettled attempts count until settle, even when older than window; usage is booked at settle time
- * - notifies subscribers on every settle (estimate may shrink or booking moves); next subscriber goes first
- *   after each reservation
- * - wait counts in-flight bookings as freeable on settle: shortfall covered by them gives `WAIT_FOR_CHANGE`, else
- *   wait for settled bookings to cover rest (lower bound; avoids false `maxWaitMs` stops)
- * - `WAIT_FOR_CHANGE` comes with re-check hint for limiter: delay until expiring settled bookings make room
- *   while in-flight ones stay
- * - invalid options return bucket with `configError` instead of throwing
- * - supports bursts up to limit or steady pacing based on window size
+ * - unsettled attempts count until settle even past window age; actual usage booked at settle time
+ * - notifies subscribers on every settle (estimate may shrink or booking moves); rotates starting subscriber after each reserve
+ * - wait treats in-flight bookings as freeable: returns `WAIT_FOR_CHANGE` if they cover shortfall, else expiry wait for
+ *   remainder (lower bound; avoids false `maxWaitMs` stops)
+ * - registers re-check hint for `WAIT_FOR_CHANGE`: delay until expiring settled bookings free room while in-flight stay
+ * - invalid options return bucket with `configError`
  */
 export function createSlidingWindow(options: SlidingWindowOptions): Bucket {
     // Reading options can throw (getter, revoked Proxy).
@@ -161,7 +153,7 @@ export function createSlidingWindow(options: SlidingWindowOptions): Bucket {
         return { ...createBucket(), configError: createLimiterError('INVALID_CONFIG', config.error) };
     }
     const { unit, limit, windowMs, used } = config.data;
-    // Ignores float residue of fractional amounts added to and removed from the totals.
+    // Ignores float drift from adding and subtracting fractional amounts.
     const tolerance = limit * 1e-9;
     // Settled usage in time order.
     const bookings: Booking[] =
@@ -198,7 +190,7 @@ export function createSlidingWindow(options: SlidingWindowOptions): Bucket {
             head++;
         }
         if (head === bookings.length) {
-            // Drops float residue of fractional amounts.
+            // Drops float drift from fractional amounts.
             settledInWindow = 0;
         }
         if (head >= 1024 && head * 2 >= bookings.length) {
@@ -208,7 +200,7 @@ export function createSlidingWindow(options: SlidingWindowOptions): Bucket {
         return time;
     }
 
-    /** Walks oldest settled bookings until `excess` has left the window; returns wait until then. */
+    /** Returns wait until expiring settled bookings free `excess`. */
     function getExpiryWaitMs(excess: number, time: number): number {
         let rest = excess;
         let waitMs = 0;
@@ -250,7 +242,7 @@ export function createSlidingWindow(options: SlidingWindowOptions): Bucket {
             }
             reservation.isOpen = false;
             inFlightCount--;
-            // Reset on last settle drops float residue of fractional amounts.
+            // Reset on last settle drops float drift from fractional amounts.
             inFlight = inFlightCount === 0 ? 0 : inFlight - reservation.amount;
             // Books actual usage at settle timestamp; keeps list in time order.
             const time = moveWindowTo(now);
@@ -263,7 +255,7 @@ export function createSlidingWindow(options: SlidingWindowOptions): Bucket {
         },
         subscribe: listeners.subscribe,
     });
-    // Settled bookings expire without notification: returns delay until they make room alongside in-flight bookings.
+    // Settled bookings expire silently; returns delay until they free room alongside in-flight ones.
     recheckHints.set(bucket, (cost, now) => {
         const amount = cost[unit] ?? 0;
         if (inFlight + amount - limit > tolerance) {
@@ -296,11 +288,10 @@ export function createTPD(limit: number, options: SlidingWindowShortcutOptions =
 }
 
 /**
- * **Evaluates wait duration across buckets**: returns required delay and change-wait flag.
+ * **Checks wait requirements across buckets**: aggregates timed wait, change-wait flag, and re-check delay.
  *
- * - checks all buckets for capacity against `cost` at `now`
- * - returns `COST_EXCEEDS_LIMIT` if cost exceeds capacity
- * - returns `BUCKET_FAILED` on unexpected bucket return values or throws
+ * - returns `COST_EXCEEDS_LIMIT` when any bucket returns `Infinity`
+ * - returns `BUCKET_FAILED` on throws, invalid return values, or `WAIT_FOR_CHANGE` without `subscribe`
  */
 export function checkBuckets(buckets: readonly Bucket[], cost: Cost, now: number): Result<BucketWait, LimiterError> {
     let waitMs = 0;
@@ -334,11 +325,11 @@ export function checkBuckets(buckets: readonly Bucket[], cost: Cost, now: number
 }
 
 /**
- * **Atomic bucket reservation**: reserves capacity across all buckets only when none must wait.
+ * **Atomically reserves across all buckets**: reserves only when no bucket requires waiting.
  *
- * - checks all buckets first; skips reservations if any bucket requires waiting
- * - rolls back reservations on partial failure with empty settle
- * - returns `BUCKET_FAILED` on bucket errors
+ * - returns `{ reserved: false, ...wait }` without reserving if any bucket must wait
+ * - rolls back prior reservations via empty `settle` if a later `reserve` throws
+ * - propagates `checkBuckets` errors and maps `reserve` throws to `BUCKET_FAILED`
  */
 export function tryReserveBuckets(
     buckets: readonly Bucket[],
@@ -371,13 +362,12 @@ export function tryReserveBuckets(
 // -------------------------------------------------------------------
 
 /**
- * **Creates subscriber list with round-robin notification**: next subscriber goes first after each reservation.
+ * **Creates round-robin subscriber list**: rotates starting subscriber after each reservation.
  *
- * - limiters dispatch in notification order; fixed order lets first subscriber take all freed capacity
- * - `rotate` (called on reserve): advances starting subscriber by one for subsequent notifications
- * - preserves notification order when no reservation occurred in between, so first subscriber keeps its turn until capacity suffices
- * - snapshot per notification supports unsubscribes while notifying
- * - throwing subscriber does not stop the others
+ * - limiters dispatch in notification order; fixed order would let first subscriber starve others
+ * - `rotate` (on reserve): advances starting index by one for next notification
+ * - keeps order when no reservation occurred between notifications so first subscriber retains its turn
+ * - iterates a snapshot so unsubscribes during notification are safe; swallows subscriber throws
  */
 function createListeners(): Listeners {
     const listeners: (() => void)[] = [];
@@ -410,7 +400,7 @@ function createListeners(): Listeners {
     };
 }
 
-/** Returns error message when `hooks` is not an object or has a non-function hook property. */
+/** Returns error message if `hooks` is not an object or has a non-function hook. */
 function findHookProblem<R>(hooks: BucketHooks<R>): string | undefined {
     if (!isObject(hooks)) {
         return 'bucket hooks must be an object';
@@ -419,7 +409,7 @@ function findHookProblem<R>(hooks: BucketHooks<R>): string | undefined {
     return invalid && `${invalid} must be a function`;
 }
 
-/** Validates sliding window configuration options. */
+/** Validates and normalizes sliding window options. */
 function validateSlidingWindowOptions(options: SlidingWindowOptions): Result<SlidingWindowConfig, string> {
     if (!isObject(options)) {
         return { ok: false, error: 'sliding window options must be an object' };
@@ -450,7 +440,7 @@ function validateSlidingWindowOptions(options: SlidingWindowOptions): Result<Sli
     return { ok: true, data: { unit, limit, windowMs: perMs, used } };
 }
 
-/** Type guard validating numeric or timestamped array prior usage. */
+/** Checks whether value is valid numeric or timestamped-array prior usage. */
 function isValidPriorUsage(value: unknown): value is PriorUsage {
     if (isFiniteNonNegative(value)) {
         return true;

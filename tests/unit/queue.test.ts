@@ -66,7 +66,7 @@ describe('createQueue', () => {
         expect(queue.getStatus()).toMatchObject({ state: 'idle', waiting: 0, lastStoppedBy: 'empty' });
     });
 
-    it('ends the run as soon as nothing is left, without waiting for room in a full window, and starts again on push', async () => {
+    it('ends immediately when drained without waiting for full window, then restarts on push', async () => {
         const clock = createTrackedClock();
         const rpm = createRPM(2);
         const queue = createQueue<number, number>({
@@ -87,7 +87,7 @@ describe('createQueue', () => {
         expect(clock.activeTimers()).toBe(0);
     });
 
-    it('sends a single probe after backoff_global, also for jobs pushed during the lock', async () => {
+    it('sends a single probe after backoff_global even when jobs are pushed during the lock', async () => {
         const clock = createFakeClock();
         const calls: string[] = [];
         let failed = false;
@@ -114,7 +114,7 @@ describe('createQueue', () => {
         expect(calls).toEqual(['a@0', 'a@1100', 'b@1200', 'c@1200', 'd@1200']);
     });
 
-    it('a stop for maxWaitMs releases every pushed job; the next push starts again, and the lock stays', async () => {
+    it('releases all pushed jobs on maxWaitMs stop while keeping the lock for subsequent pushes', async () => {
         const clock = createFakeClock();
         const calls: string[] = [];
         let hasQuota = false;
@@ -158,7 +158,7 @@ describe('createQueue', () => {
         expect(calls).toEqual(['a', 'e', 'f']);
     });
 
-    it('ends an aborted job at once wherever it waits, and never runs it again', async () => {
+    it('ends aborted jobs immediately across running, queued, and retrying states', async () => {
         const clock = createFakeClock();
         const calls: string[] = [];
         const signals = new Map<string, AbortSignal>();
@@ -187,7 +187,7 @@ describe('createQueue', () => {
             void promise.then((outcome) => results.set(job, `${summary(outcome)}@${clock.now()}`));
         }
 
-        // In-flight: aborted immediately, reflecting in processJob signal.
+        // In-flight: aborts immediately and forwards to processJob signal.
         await clock.advance(500);
         controllers.get('running')?.abort(new Error('caller gone'));
         await clock.advance(0);
@@ -195,12 +195,12 @@ describe('createQueue', () => {
         expect(signals.get('running')?.aborted).toBe(true);
         expect(await pushed.get('running')).toMatchObject({ error: { cause: { message: 'caller gone' } } });
 
-        // Queued: aborted immediately before execution.
+        // Queued: aborts immediately without running.
         controllers.get('waiting')?.abort();
         await clock.advance(0);
         expect(results.get('waiting')).toBe('released ABORTED@500');
 
-        // Awaiting retry: aborted without second attempt while 'last' claims slot.
+        // Awaiting retry: aborts without retrying while 'last' takes the slot.
         await clock.advance(2500);
         expect(calls).toEqual(['running', 'retry', 'last']);
         controllers.get('retry')?.abort();
@@ -212,7 +212,7 @@ describe('createQueue', () => {
         expect(queue.getStatus().state).toBe('idle');
     });
 
-    it('ends an aborted job that waits in the buffer for room in a bucket at once, without booking it', async () => {
+    it('aborts buffered job waiting on a bucket immediately without booking capacity', async () => {
         const clock = createFakeClock();
         const tpm = createTPM(100);
         const calls: string[] = [];
@@ -239,14 +239,14 @@ describe('createQueue', () => {
         expect(calls).toEqual(['a@0', 'c@1000']);
     });
 
-    it('releases a job pushed with an aborted signal at once', async () => {
+    it('releases job pushed with already-aborted signal immediately', async () => {
         const queue = createQueue<string, string>({ processJob: (job) => ({ ok: true, data: job }) });
         const outcome = await queue.push('a', { signal: AbortSignal.abort('gone') });
         expect(outcome).toMatchObject({ ok: false, status: 'released', error: { code: 'ABORTED', cause: 'gone' } });
         expect(queue.getStatus().state).toBe('idle');
     });
 
-    it('ends the run at once when the job a lock waits for is aborted', async () => {
+    it('ends run immediately when the only job waiting on the lock is aborted', async () => {
         const clock = createTrackedClock();
         const queue = createQueue<string, string>({
             clock,
@@ -264,7 +264,7 @@ describe('createQueue', () => {
         expect(clock.activeTimers()).toBe(0);
     });
 
-    it('ends the run at once when the last waiting job is aborted during a bucket wait (Gemini4 21)', async () => {
+    it('ends run immediately when last waiting job is aborted during bucket wait (Gemini4 21)', async () => {
         const clock = createTrackedClock();
         const queue = createQueue<string, string>({
             clock,
@@ -285,7 +285,7 @@ describe('createQueue', () => {
         expect(clock.activeTimers()).toBe(0);
     });
 
-    it('ends the run at once when the probe and the waiting job of a lock are aborted (Gemini4 21)', async () => {
+    it('ends run immediately when both probe and waiting job are aborted during lock (Gemini4 21)', async () => {
         const clock = createTrackedClock();
         const queue = createQueue<string, string>({
             clock,
@@ -310,7 +310,7 @@ describe('createQueue', () => {
         expect(clock.activeTimers()).toBe(0);
     });
 
-    it('stop() releases every pushed job with STOPPED, lets the running one finish, and a later push starts again', async () => {
+    it('releases queued jobs on stop(), lets running job finish, and restarts on later push', async () => {
         const clock = createFakeClock();
         const queue = createQueue<string, string>({
             clock,
@@ -325,14 +325,14 @@ describe('createQueue', () => {
         // Jobs 'b' and 'c' remain queued awaiting slot capacity.
         expect(queue.getStatus()).toMatchObject({ running: 1, buffered: 0, waiting: 2 });
         const stopped = queue.stop();
-        // Job pushed during stopping phase executes in subsequent run.
+        // Push during stopping runs in the next run.
         const late = queue.push('late');
         expect((await clock.settle(Promise.all(first))).map(summary)).toEqual([
             'done a',
             'released STOPPED',
             'released STOPPED',
         ]);
-        // 'late' belongs to the next run and is not part of this summary.
+        // 'late' belongs to the next run, not this summary.
         expect(await clock.settle(stopped)).toEqual({
             ok: true,
             data: { done: 1, failed: 0, released: 2, stoppedBy: 'stop' },
@@ -341,7 +341,7 @@ describe('createQueue', () => {
         expect(summary(await clock.settle(queue.push('after')))).toBe('done after');
     });
 
-    it('fails a job with an invalid cost or signal, and releases every push when the options are invalid', async () => {
+    it('fails pushes with invalid cost or signal, and releases all pushes on invalid queue config', async () => {
         const queue = createQueue<string, string>({ processJob: (job) => ({ ok: true, data: job }) });
         expect(summary(await queue.push('a', { cost: { tokens: -1 } }))).toBe('failed INVALID_COST');
         expect(summary(await queue.push('a', { signal: 'no' as never }))).toBe('failed INVALID_CONFIG');
@@ -359,7 +359,7 @@ describe('createQueue', () => {
         expect(await throwing.stop()).toMatchObject({ ok: false, error: { code: 'INVALID_CONFIG' } });
     });
 
-    it('fails a push whose options throw while read with INVALID_CONFIG, and the queue keeps working', async () => {
+    it('fails push with throwing options getter as INVALID_CONFIG without breaking the queue', async () => {
         const queue = createQueue<string, string>({ processJob: (job) => ({ ok: true, data: job }) });
         const options = {
             get cost(): never {
@@ -373,7 +373,7 @@ describe('createQueue', () => {
         expect(summary(await queue.push('b'))).toBe('done b');
     });
 
-    it('releases a job aborted while the limiter fetches it, without running it', async () => {
+    it('releases job aborted mid-fetch without running it', async () => {
         const clock = createFakeClock();
         const started: string[] = [];
         const queue = createQueue<string, string>({
@@ -396,7 +396,7 @@ describe('createQueue', () => {
         expect(started).toEqual(['b']);
     });
 
-    it('releases a running job aborted while the queue stops with ABORTED, and the stop still finishes', async () => {
+    it('releases running job aborted during stop() with ABORTED and completes stop', async () => {
         const clock = createFakeClock();
         const signals: AbortSignal[] = [];
         const queue = createQueue<string, string>({
@@ -422,7 +422,7 @@ describe('createQueue', () => {
         expect(queue.getStatus()).toMatchObject({ state: 'idle', running: 0, waiting: 0 });
     });
 
-    it('hands the probe to the next job when the caller aborts the probe, without retry warning or failure', async () => {
+    it('passes probe to next job when caller aborts active probe without retry warning or failure', async () => {
         const clock = createFakeClock();
         const logs: LogEntry[] = [];
         const started: string[] = [];
@@ -457,7 +457,7 @@ describe('createQueue', () => {
         expect(logs.at(-1)?.data).toEqual({ done: 1, failed: 0, released: 1, stoppedBy: 'empty' });
     });
 
-    it('counts a caller-aborted job whose processJob throws or returns fatal as released, without an error log', async () => {
+    it('counts caller-aborted job that throws or returns fatal as released without error log', async () => {
         for (const ending of ['throw', 'fatal'] as const) {
             const clock = createFakeClock();
             const logs: LogEntry[] = [];
@@ -483,7 +483,7 @@ describe('createQueue', () => {
         }
     });
 
-    it('releases a job pushed while the run stops with the next stop(), and never starts it', async () => {
+    it('releases job pushed during stop when stop() is called again without starting it', async () => {
         const clock = createFakeClock();
         const started: string[] = [];
         const queue = createQueue<string, string>({
@@ -508,7 +508,7 @@ describe('createQueue', () => {
         expect(queue.getStatus()).toMatchObject({ state: 'idle', waiting: 0 });
     });
 
-    it('releases a job pushed while the run stops for maxWaitMs with a following stop()', async () => {
+    it('releases job pushed during maxWaitMs stop when stop() follows', async () => {
         const clock = createFakeClock();
         const started: string[] = [];
         const queue = createQueue<string, string>({
@@ -538,7 +538,7 @@ describe('createQueue', () => {
         expect(started).toEqual(['b', 'a']);
     });
 
-    it('logs the pushed job, not its internal wrapper, in Job failed, HOOK_FAILED and the hang warning', async () => {
+    it('logs original pushed job instead of internal wrapper in failure, hook, and hang logs', async () => {
         const clock = createFakeClock();
         const logs: LogEntry[] = [];
         const queue = createQueue<string, string>({
@@ -565,7 +565,7 @@ describe('createQueue', () => {
         ]);
     });
 
-    it('passes onAttempt the pushed job', async () => {
+    it('passes original pushed job to onAttempt', async () => {
         const seen: string[] = [];
         const queue = createQueue<string, string>({
             processJob: (job) => ({ ok: true, data: job }),
@@ -577,7 +577,71 @@ describe('createQueue', () => {
         expect(seen).toEqual(['a true 1']);
     });
 
-    it('starts every pushed job at once in push order with concurrency Infinity', async () => {
+    it('passes willRetry to onAttempt', async () => {
+        const seen: [string, number, boolean][] = [];
+        const queue = createQueue<string, string>({
+            processJob: (job, { attempt }) =>
+                attempt === 1
+                    ? { ok: false, error: { type: 'retry_immediate', message: 'x' } }
+                    : { ok: true, data: job },
+            onAttempt: (job, _result, info) => {
+                seen.push([job, info.attempt, info.willRetry]);
+            },
+        });
+        expect(summary(await queue.push('a'))).toBe('done a');
+        expect(seen).toEqual([
+            ['a', 1, true],
+            ['a', 2, false],
+        ]);
+    });
+
+    it('passes willRetry false to onAttempt when aborted job returns retryable failure', async () => {
+        const clock = createFakeClock();
+        const controller = new AbortController();
+        const seen: [string, number, boolean][] = [];
+        const queue = createQueue<string, string>({
+            clock,
+            processJob: async () => {
+                await sleep(clock, 100);
+                return { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 100 } };
+            },
+            onAttempt: (job, _result, info) => {
+                seen.push([job, info.attempt, info.willRetry]);
+            },
+        });
+        const pushed = queue.push('a', { signal: controller.signal });
+        await clock.advance(50);
+        controller.abort();
+        expect(summary(await clock.settle(pushed))).toBe('released ABORTED');
+        // Push settles on abort; attempt finishes at t=100.
+        await clock.advance(50);
+        expect(seen).toEqual([['a', 1, false]]);
+        expect(queue.getStatus()).toMatchObject({ state: 'idle', running: 0 });
+    });
+
+    it('ignores holdSlotUntilJobDone at runtime', async () => {
+        const clock = createFakeClock();
+        const started: string[] = [];
+        const queue = createQueue<string, string>({
+            clock,
+            concurrency: 1,
+            holdSlotUntilJobDone: true,
+            processJob: (job) => {
+                started.push(`${job}@${clock.now()}`);
+                return { ok: true, data: job };
+            },
+            onAttempt: async (job) => {
+                if (job === 'a') {
+                    await sleep(clock, 100);
+                }
+            },
+        } as never);
+        const outcomes = await clock.settle(Promise.all([queue.push('a'), queue.push('b')]));
+        expect(outcomes.map(summary)).toEqual(['done a', 'done b']);
+        expect(started).toEqual(['a@0', 'b@0']);
+    });
+
+    it('starts all pushed jobs immediately in push order with concurrency Infinity', async () => {
         const clock = createTrackedClock();
         const started: [number, number][] = [];
         const queue = createQueue<number, number>({
@@ -600,37 +664,34 @@ describe('createQueue', () => {
     it.each([
         ['another job waits', ['a', 'b']],
         ['it is the only job', ['a']],
-    ])(
-        'ends the run and starts the next job when a job aborted during onAttempt is released after it, when %s',
-        async (_name, jobs) => {
-            const clock = createTrackedClock();
-            const controller = new AbortController();
-            const started: string[] = [];
-            const queue = createQueue<string, string>({
-                clock,
-                concurrency: 1,
-                processJob: (job, { attempt }) => {
-                    started.push(`${job}#${attempt}@${clock.now()}`);
-                    return job === 'a'
-                        ? { ok: false, error: { type: 'retry_immediate', message: 'x' } }
-                        : { ok: true, data: job };
-                },
-                onAttempt: async () => {
-                    await sleep(clock, 100);
-                },
-            });
-            const pushed = jobs.map((job) => queue.push(job, job === 'a' ? { signal: controller.signal } : {}));
-            await clock.advance(50);
-            controller.abort();
-            await clock.advance(1_000);
-            expect((await Promise.all(pushed)).map(summary)).toEqual(
-                jobs.map((job) => (job === 'a' ? 'released ABORTED' : `done ${job}`)),
-            );
-            expect(started).toEqual(jobs.map((job) => `${job}#1@${job === 'a' ? 0 : 100}`));
-            expect(queue.getStatus()).toMatchObject({ state: 'idle', waiting: 0, running: 0 });
-            expect(clock.activeTimers()).toBe(0);
-        },
-    );
+    ])('finishes cleanly when a job aborted during onAttempt is released afterward (%s)', async (_name, jobs) => {
+        const clock = createTrackedClock();
+        const controller = new AbortController();
+        const started: string[] = [];
+        const queue = createQueue<string, string>({
+            clock,
+            concurrency: 1,
+            processJob: (job, { attempt }) => {
+                started.push(`${job}#${attempt}@${clock.now()}`);
+                return job === 'a'
+                    ? { ok: false, error: { type: 'retry_immediate', message: 'x' } }
+                    : { ok: true, data: job };
+            },
+            onAttempt: async () => {
+                await sleep(clock, 100);
+            },
+        });
+        const pushed = jobs.map((job) => queue.push(job, job === 'a' ? { signal: controller.signal } : {}));
+        await clock.advance(50);
+        controller.abort();
+        await clock.advance(1_000);
+        expect((await Promise.all(pushed)).map(summary)).toEqual(
+            jobs.map((job) => (job === 'a' ? 'released ABORTED' : `done ${job}`)),
+        );
+        expect(started).toEqual(jobs.map((job) => `${job}#1@${job === 'a' ? 0 : 100}`));
+        expect(queue.getStatus()).toMatchObject({ state: 'idle', waiting: 0, running: 0 });
+        expect(clock.activeTimers()).toBe(0);
+    });
 });
 
 describe('createQueue stop() summary', () => {
@@ -647,7 +708,7 @@ describe('createQueue stop() summary', () => {
         return { clock, queue };
     }
 
-    it('accounts for every pushed job: done + failed + released equals the number of pushes', async () => {
+    it('counts all pushed jobs across done, failed, and released', async () => {
         const { clock, queue } = createSlowQueue();
         const pushed = ['a', 'b', 'c', 'd', 'e'].map((job) => queue.push(job));
         await clock.advance(10);
@@ -662,7 +723,7 @@ describe('createQueue stop() summary', () => {
         ]);
     });
 
-    it('counts a job aborted while it waits in the queue as released', async () => {
+    it('counts job aborted while waiting in queue as released', async () => {
         const { clock, queue } = createSlowQueue();
         const controller = new AbortController();
         const pushed = [queue.push('a'), queue.push('b', { signal: controller.signal }), queue.push('c')];
@@ -673,7 +734,7 @@ describe('createQueue stop() summary', () => {
         expect((await Promise.all(pushed)).map(summary)).toEqual(['done a', 'released ABORTED', 'released STOPPED']);
     });
 
-    it('does not carry released jobs of an earlier run into a later summary', async () => {
+    it('does not carry released counts from earlier run into later summary', async () => {
         const { clock, queue } = createSlowQueue();
         const first = [queue.push('a'), queue.push('b')];
         await clock.advance(10);
@@ -727,7 +788,7 @@ describe('createQueue when the run fails', () => {
         const { clock, state, queue } = createFailingQueue();
         const pushed = ['retry', 'slow', 'c', 'd', 'e'].map((job) => queue.push(job));
         await clock.advance(500);
-        // 'retry' waits in the buffer for its retry, 'slow' and 'c' run, 'd' and 'e' wait in the queue.
+        // 'retry' buffered, 'slow' and 'c' running, 'd' and 'e' queued.
         expect(queue.getStatus()).toMatchObject({ running: 2, buffered: 1, waiting: 2 });
         state.isBroken = true;
         const outcomes = await clock.settle(Promise.all(pushed));
@@ -744,7 +805,7 @@ describe('createQueue when the run fails', () => {
         expect(queue.getStatus()).toMatchObject({ state: 'idle', lastStoppedBy: 'error', waiting: 0 });
     });
 
-    it('runs a job pushed while a failed run winds down in a new run, instead of failing it with the old error', async () => {
+    it('runs job pushed while failed run winds down in a fresh run', async () => {
         const { clock, state, queue } = createFailingQueue();
         const running = queue.push('c');
         await clock.advance(100);
@@ -763,7 +824,7 @@ describe('createQueue when the run fails', () => {
         expect(clock.now()).toBe(2_000);
     });
 
-    it('reports STOPPED again for a stop() in the run after a failed one', async () => {
+    it('reports STOPPED on stop() in a run following a failed run', async () => {
         const { clock, state, queue } = createFailingQueue();
         state.isBroken = true;
         expect(summary(await clock.settle(queue.push('a')))).toBe('released BUCKET_FAILED');
@@ -778,7 +839,7 @@ describe('createQueue when the run fails', () => {
 });
 
 describe('createQueue priority', () => {
-    /** Creates queue holding slot until release trigger is invoked. */
+    /** Queue holding its single slot until `release()` is called. */
     function createHeldQueue() {
         const clock = createFakeClock();
         const started: string[] = [];
@@ -824,7 +885,7 @@ describe('createQueue priority', () => {
         // Unbounded queue buffer behaves identically to buffer size 2.
         ['default buffer', undefined, ['A@0', 'X@100', 'A@1600', 'Y@1610']],
     ] as const)(
-        'keeps a retry in the limiter ahead of higher-priority waiting jobs (%s)',
+        'keeps buffered retry ahead of higher-priority waiting jobs (%s)',
         async (_name, maxBufferSize, expected) => {
             const clock = createFakeClock();
             const started: string[] = [];
@@ -855,7 +916,7 @@ describe('createQueue priority', () => {
     );
 
     it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '1', {}])(
-        'fails a push with priority %p with INVALID_CONFIG without running it',
+        'fails push with invalid priority %p as INVALID_CONFIG without running it',
         async (priority) => {
             let calls = 0;
             const queue = createQueue<string, string>({
@@ -869,7 +930,7 @@ describe('createQueue priority', () => {
         },
     );
 
-    it('fails a push whose priority getter throws with INVALID_CONFIG', async () => {
+    it('fails push with throwing priority getter as INVALID_CONFIG', async () => {
         const queue = createQueue<string, string>({ processJob: (job) => ({ ok: true, data: job }) });
         const options = {
             get priority(): number {
@@ -883,7 +944,7 @@ describe('createQueue priority', () => {
         expect(summary(await queue.push('b'))).toBe('done b');
     });
 
-    it('removes an aborted high-priority waiting job, and the next job starts', async () => {
+    it('removes aborted high-priority waiting job and starts next job', async () => {
         const { clock, queue, started, held, release } = createHeldQueue();
         await clock.advance(0);
         const controller = new AbortController();
@@ -897,7 +958,7 @@ describe('createQueue priority', () => {
         expect(started).toEqual(['hold', 'low']);
     });
 
-    it('stop() releases waiting jobs of every priority with STOPPED', async () => {
+    it('releases waiting jobs of all priorities with STOPPED on stop()', async () => {
         const { clock, queue, held, release } = createHeldQueue();
         await clock.advance(0);
         const pushed = [-1, 0, 2].map((priority) => queue.push(`p${priority}`, { priority }));
@@ -911,7 +972,7 @@ describe('createQueue priority', () => {
         await clock.settle(Promise.all([held, stopped]));
     });
 
-    it('a maxWaitMs stop releases waiting jobs of every priority with MAX_WAIT_EXCEEDED', async () => {
+    it('releases waiting jobs of all priorities with MAX_WAIT_EXCEEDED on maxWaitMs stop', async () => {
         const clock = createFakeClock();
         const queue = createQueue<string, string>({
             clock,

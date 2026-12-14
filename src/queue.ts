@@ -65,9 +65,9 @@ const UNLIMITED_BUFFER = Number.POSITIVE_INFINITY;
  */
 export function createQueue<J, D>(options: QueueOptions<J, D>): Queue<J, D> {
     const waiting: Entry<J, D>[] = [];
-    // Error of failed current run; replaces STOPPED of jobs limiter releases for that failure.
+    // Current run failure error; replaces STOPPED on jobs released by that failure.
     let runError: LimiterError | undefined;
-    // Counter of current run; replaced per run so pending stop() keeps count of its run.
+    // Current run's counter; replaced per run so pending stop() keeps its own count.
     let releasedWaiting: ReleaseCounter = { count: 0 };
     let limiter: Limiter;
     try {
@@ -95,6 +95,8 @@ export function createQueue<J, D>(options: QueueOptions<J, D>): Queue<J, D> {
         const { processJob, onAttempt } = read as Partial<QueueOptions<J, D>>;
         const wrapped: LimiterOptions<Entry<J, D>, D> = {
             ...read,
+            // Unsupported on queue (no onJobDone); override key copied by readOptions from untyped callers.
+            holdSlotUntilJobDone: false,
             maxBufferSize: read.maxBufferSize === undefined ? UNLIMITED_BUFFER : read.maxBufferSize,
             fetchJob: () => {
                 const entry = waiting.shift();
@@ -215,7 +217,7 @@ export function createQueue<J, D>(options: QueueOptions<J, D>): Queue<J, D> {
         if (index !== -1) {
             waiting.splice(index, 1);
             releasedWaiting.count++;
-            // Re-checks the source so a run waiting on a bucket or lock timer ends at once when nothing is left.
+            // Re-check source so a run waiting on bucket/lock timer exits immediately when empty.
             if (!limiter.isIdle()) {
                 limiter.wake();
             }
@@ -291,7 +293,7 @@ function abortedOutcome<D>(signal: AbortSignal | undefined): JobOutcome<D> {
     return { ok: false, status: 'released', error: createLimiterError('ABORTED', signal?.reason) };
 }
 
-/** Creates stub queue rejecting calls when initial options are invalid. */
+/** Creates stub queue whose `push` and `stop` return config error. */
 function createInvalidQueue<J, D>(error: LimiterError): Queue<J, D> {
     return {
         push: () => Promise.resolve({ ok: false, status: 'released', error }),

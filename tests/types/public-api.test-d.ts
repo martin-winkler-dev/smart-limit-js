@@ -72,3 +72,24 @@ expectTypeOf(queue.getStatus().waiting).toEqualTypeOf<number>();
 expectTypeOf(queue.stop({ abort: true })).toEqualTypeOf<Promise<Result<RunSummary, LimiterError>>>();
 // @ts-expect-error queue manages own source; fetchJob is disallowed
 createQueue<Paper, boolean>({ processJob: () => ({ ok: true, data: true }), fetchJob: () => null });
+
+createLimiter<Paper, boolean>({
+    fetchJob: () => null,
+    processJob: () => ({ ok: true, data: true }),
+    holdSlotUntilJobDone: true,
+    onAttempt: (_paper, _result, info) => {
+        expectTypeOf(info.willRetry).toEqualTypeOf<boolean>();
+    },
+    onJobDone: (_paper, _result, info) => {
+        expectTypeOf(info.willRetry).toEqualTypeOf<boolean>();
+    },
+});
+runAll<Paper, boolean>([], { processJob: () => ({ ok: true, data: true }), holdSlotUntilJobDone: true });
+createLimiter<Paper, boolean>({
+    fetchJob: () => null,
+    processJob: () => ({ ok: true, data: true }),
+    // @ts-expect-error holdSlotUntilJobDone must be a boolean
+    holdSlotUntilJobDone: 1,
+});
+// @ts-expect-error queue has no onJobDone; holdSlotUntilJobDone is disallowed
+createQueue<Paper, boolean>({ processJob: () => ({ ok: true, data: true }), holdSlotUntilJobDone: true });

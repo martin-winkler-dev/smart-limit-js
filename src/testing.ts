@@ -7,13 +7,13 @@ import type { Clock } from './types.js';
 // --- 1. Types
 // -------------------------------------------------------------------
 
-/** Test clock allowing deterministic manual time advancement. */
+/** Virtual test clock with manual time control. */
 export type FakeClock = Clock & {
-    /** Advances virtual time by specified milliseconds, firing elapsed timers in order. */
+    /** Advances virtual time by `ms`, firing due timers in order. */
     advance(ms: number): Promise<void>;
     /**
-     * Runs virtual clock until promise settles, advancing timers as needed.
-     * @throws When promise never settles or timers run out.
+     * Advances virtual timers until `promise` settles.
+     * @throws When `promise` rejects or never settles (no timers left or 100,000 timer limit hit).
      */
     settle<T>(promise: Promise<T>): Promise<T>;
 };
@@ -23,9 +23,9 @@ export type FakeClock = Clock & {
 // -------------------------------------------------------------------
 
 /**
- * **Creates virtual fake clock for deterministic testing.**
+ * **Creates deterministic fake clock for testing.**
  *
- * - advances time only when stepped via `advance` or `settle`
+ * - advances time only via `advance` or `settle`
  * - replaces system clock in `createLimiter({ clock })`
  */
 export function createFakeClock(start = 0): FakeClock {
@@ -33,7 +33,7 @@ export function createFakeClock(start = 0): FakeClock {
     let lastId = 0;
     const timers = new Map<number, { at: number; callback: () => void }>();
 
-    /** Finds earliest timer due before or at limit. */
+    /** Finds earliest timer due at or before `limit`. */
     function nextDue(limit: number) {
         let due: [number, { at: number; callback: () => void }] | undefined;
         for (const timer of timers) {
@@ -44,7 +44,7 @@ export function createFakeClock(start = 0): FakeClock {
         return due;
     }
 
-    /** Fires next due timer; returns true if a timer fired. */
+    /** Fires next due timer; returns whether one fired. */
     async function fire(limit: number): Promise<boolean> {
         const due = nextDue(limit);
         if (!due) {

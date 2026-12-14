@@ -7,8 +7,6 @@ import { readLockState } from '../../src/limiter.js';
 import type { LimiterLockState } from '../../src/run-state.js';
 import { createFakeClock, type FakeClock } from '../../src/testing.js';
 
-/** Verifies lock state transitions, error tracking, and epoch increments. */
-
 function sleep(clock: FakeClock, ms: number) {
     return new Promise<void>((resolve) => clock.setTimeout(resolve, ms));
 }
@@ -25,7 +23,7 @@ function lockOf(limiter: Limiter): Omit<LimiterLockState, 'isStoppedByUser' | 'l
 const UNLOCKED = { status: 'unlocked', lockedSince: 0, lockUntil: 0, consecutiveFailures: 0 } as const;
 
 describe('lock state machine', () => {
-    it('increments the epoch on start, lock, probe start and unlock, and resets the lock on unlock', async () => {
+    it('increments epoch across lock lifecycle and resets state on unlock', async () => {
         const clock = createFakeClock();
         const seen: [string, ReturnType<typeof lockOf>][] = [];
         let attempts = 0;
@@ -54,17 +52,17 @@ describe('lock state machine', () => {
         await clock.settle(run);
         expect(seen).toEqual([
             ['start job 1 attempt 1', { ...UNLOCKED, epoch: 1 }],
-            // Lock initialized: increments epoch, sets lockedSince/lockUntil, records first failure.
+            // Locked: increments epoch, sets lock window and failure count.
             [
                 'after job 1 attempt 1',
                 { status: 'waiting', epoch: 2, lockedSince: 100, lockUntil: 1_100, consecutiveFailures: 1 },
             ],
-            // Probe started: increments epoch to retrying state.
+            // Probe started: transitions to retrying.
             [
                 'start job 1 attempt 2',
                 { status: 'retrying', epoch: 3, lockedSince: 100, lockUntil: 1_100, consecutiveFailures: 1 },
             ],
-            // Probe failed: increments epoch and consecutiveFailures, extends lockUntil.
+            // Probe failed: increments failures and extends lockUntil.
             [
                 'after job 1 attempt 2',
                 { status: 'waiting', epoch: 4, lockedSince: 100, lockUntil: 2_200, consecutiveFailures: 2 },
@@ -73,7 +71,7 @@ describe('lock state machine', () => {
                 'start job 1 attempt 3',
                 { status: 'retrying', epoch: 5, lockedSince: 100, lockUntil: 2_200, consecutiveFailures: 2 },
             ],
-            // Probe succeeded: increments epoch and resets lock state.
+            // Probe succeeded: unlocks and resets state.
             ['after job 1 attempt 3', { ...UNLOCKED, epoch: 6 }],
             ['start job 2 attempt 4', { ...UNLOCKED, epoch: 6 }],
             ['after job 2 attempt 4', { ...UNLOCKED, epoch: 6 }],
@@ -82,7 +80,7 @@ describe('lock state machine', () => {
         expect(lockOf(limiter)).toEqual({ ...UNLOCKED, epoch: 7 });
     });
 
-    it('keeps a persisted lock across runs, gives a new run a fresh lockedSince, and resets it all with force', async () => {
+    it('persists lock across runs with fresh lockedSince, and resets on force', async () => {
         const clock = createFakeClock();
         const limiter = createLimiter<number, number>({
             clock,
@@ -100,7 +98,7 @@ describe('lock state machine', () => {
         expect(lockOf(limiter)).toEqual({ ...persisted, epoch: 2 });
         expect(readLockState(limiter)?.isStoppedByUser).toBe(false);
 
-        // Unforced: retains lockUntil and failures, assigning fresh lockedSince budget.
+        // Unforced: keeps lockUntil/failures, resets lockedSince budget.
         await clock.advance(10_000);
         const second = limiter.start();
         expect(lockOf(limiter)).toEqual({ ...persisted, lockedSince: 10_000, epoch: 3 });
@@ -109,14 +107,13 @@ describe('lock state machine', () => {
             data: { done: 0, failed: 0, released: 0, stoppedBy: 'max_wait_exceeded' },
         });
 
-        // Forced restart: full lock state reset.
         void limiter.start({ force: true });
         expect(lockOf(limiter)).toEqual({ ...UNLOCKED, epoch: 4 });
         await clock.settle(limiter.stop());
         expect(readLockState(limiter)?.isStoppedByUser).toBe(true);
     });
 
-    it('stop() during a probe steps back to waiting without an epoch change, so the probe result still applies', async () => {
+    it('reverts probe to waiting on stop() without epoch change so probe result still applies', async () => {
         const clock = createFakeClock();
         let attempts = 0;
         const limiter: Limiter = createLimiter<number, number>({
@@ -143,11 +140,11 @@ describe('lock state machine', () => {
         const result = await clock.settle(limiter.start());
         expect(result).toEqual({ ok: true, data: { done: 1, failed: 0, released: 0, stoppedBy: 'stop' } });
         expect(attempts).toBe(2);
-        // Probe succeeded during stopping phase: unlocks state.
+        // Probe succeeded while stopping: unlocks state.
         expect(lockOf(limiter)).toEqual({ ...UNLOCKED, epoch: 4 });
     });
 
-    it('reads nothing for an object that is not a configured limiter', () => {
+    it('returns undefined for unconfigured limiter', () => {
         const invalid = createLimiter({} as never);
         expect(readLockState(invalid)).toBeUndefined();
     });

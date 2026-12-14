@@ -20,7 +20,7 @@ function sleep(clock: FakeClock, ms: number): Promise<void> {
     return new Promise((resolve) => clock.setTimeout(resolve, ms));
 }
 
-/** Creates queues on a shared concurrency bucket and sliding window. */
+/** Creates queues sharing a concurrency bucket and sliding window. */
 function setup(names: string[], concurrency: number, requestsPerSecond: number, durationMs: number): Setup {
     const clock = createFakeClock();
     const starts: Start[] = [];
@@ -44,12 +44,12 @@ function setup(names: string[], concurrency: number, requestsPerSecond: number, 
     return { clock, starts, queues };
 }
 
-/** Pushes multiple jobs into queue simultaneously. */
+/** Pushes batch of jobs into queue at current clock time. */
 function pushBacklog(clock: FakeClock, queue: Queue<number, number>, count: number): Promise<unknown> {
     return Promise.all(Array.from({ length: count }, () => queue.push(clock.now())));
 }
 
-/** Periodically pushes jobs at fixed intervals until deadline. */
+/** Pushes one job every interval until deadline. */
 async function pushTrickle(clock: FakeClock, queue: Queue<number, number>, everyMs: number, untilMs: number) {
     const pushed: Promise<unknown>[] = [];
     for (let at = everyMs; at <= untilMs; at += everyMs) {
@@ -60,7 +60,7 @@ async function pushTrickle(clock: FakeClock, queue: Queue<number, number>, every
     return pushed.length;
 }
 
-/** Computes proportional start share per queue before deadline. */
+/** Computes each queue's share of starts before deadline. */
 function shares(starts: Start[], untilMs: number): Record<string, number> {
     const early = starts.filter((start) => start.at < untilMs);
     const counts: Record<string, number> = {};
@@ -70,12 +70,12 @@ function shares(starts: Start[], untilMs: number): Record<string, number> {
     return Object.fromEntries(Object.entries(counts).map(([name, count]) => [name, count / early.length]));
 }
 
-/** Returns latest start timestamp for given queue. */
+/** Returns latest start timestamp for queue. */
 function lastStart(starts: Start[], queue: string): number {
     return Math.max(...starts.filter((start) => start.queue === queue).map((start) => start.at));
 }
 
-/** Asserts window-bound equal load progresses evenly across queues. */
+/** Asserts equal window-bound load splits evenly across queues. */
 async function expectEqualSplitOnWindow(names: string[]) {
     const { clock, starts, queues } = setup(names, 10, 5, 10);
     await clock.settle(Promise.all(['a', 'b'].map((name) => pushBacklog(clock, queues[name], 100))));
@@ -90,7 +90,7 @@ async function expectEqualSplitOnWindow(names: string[]) {
     expect(split.a).toBeLessThanOrEqual(0.6);
 }
 
-/** Runs equal backlogs on a shared token window where every settle frees most of the estimate. */
+/** Runs equal backlogs on shared token window where settles free estimated capacity. */
 async function runOnTokenWindow(names: string[], cost: number, usage: number): Promise<string[]> {
     const clock = createFakeClock();
     const shared = createTPM(1000);
@@ -111,11 +111,11 @@ async function runOnTokenWindow(names: string[], cost: number, usage: number): P
         Array.from({ length: 30 }, () => queue.push(0, { cost: { tokens: cost } })),
     );
     await clock.settle(Promise.all(pushed));
-    // Only starts while every queue still had jobs left.
+    // Slice to window where all queues still had work.
     return starts.slice(0, Math.min(...names.map((name) => starts.lastIndexOf(name))) + 1);
 }
 
-/** Returns longest run of consecutive starts by one queue. */
+/** Returns longest streak of consecutive starts by one queue. */
 function longestStreak(starts: string[]): number {
     let longest = 0;
     let streak = 0;
@@ -126,17 +126,17 @@ function longestStreak(starts: string[]): number {
     return longest;
 }
 
-describe('fairness of queues on a shared token window with usage below the estimate', () => {
+describe('shared token window fairness when usage is below estimate', () => {
     it.each([
         // Every settle frees less than one job needs.
         [['a', 'b'], 250, 20],
         [['a', 'b', 'c'], 250, 20],
-        // Two settles are needed per start: a rotation per settle would always favor the same queue.
+        // Two settles per start: rotating per settle would starve one queue.
         [['a', 'b'], 250, 125],
         // One settle frees room for a whole job.
         [['a', 'b', 'c'], 250, 0],
         [['c', 'b', 'a'], 100, 50],
-    ])('%p with cost %p and usage %p: capacity freed by settles is split evenly', async (names, cost, usage) => {
+    ])('%p (cost %p, usage %p): splits freed capacity evenly', async (names, cost, usage) => {
         const starts = await runOnTokenWindow(names, cost, usage);
         expect(starts.length).toBeGreaterThanOrEqual(names.length * 25);
         for (const name of names) {
@@ -147,16 +147,16 @@ describe('fairness of queues on a shared token window with usage below the estim
     });
 });
 
-describe('fairness of queues on shared buckets', () => {
-    it('window-bound, equal load: both queues start jobs in every window and split evenly', async () => {
+describe('shared bucket fairness', () => {
+    it('window-bound equal load: splits evenly and runs both queues each window', async () => {
         await expectEqualSplitOnWindow(['a', 'b']);
     });
 
-    it('window-bound, equal load: order of creation does not matter', async () => {
+    it('window-bound equal load: independent of queue creation order', async () => {
         await expectEqualSplitOnWindow(['b', 'a']);
     });
 
-    it('concurrency-bound, equal load: both queues split evenly', async () => {
+    it('concurrency-bound equal load: splits evenly', async () => {
         const { clock, starts, queues } = setup(['a', 'b'], 2, 1000, 100);
         await clock.settle(Promise.all(['a', 'b'].map((name) => pushBacklog(clock, queues[name], 100))));
         const split = shares(starts, 2000);
@@ -164,7 +164,7 @@ describe('fairness of queues on shared buckets', () => {
         expect(split.a).toBeLessThanOrEqual(0.6);
     });
 
-    it('window-bound, trickle vs backlog: every trickle job starts within 2,000 ms of its push', async () => {
+    it('window-bound trickle vs backlog: trickle jobs start within 2,000 ms', async () => {
         const { clock, starts, queues } = setup(['a', 'b'], 10, 5, 10);
         const backlog = pushBacklog(clock, queues.a, 500);
         const count = await clock.settle(pushTrickle(clock, queues.b, 500, 20_000));
@@ -174,7 +174,7 @@ describe('fairness of queues on shared buckets', () => {
         expect(Math.max(...trickle.map((start) => start.at - start.pushedAt))).toBeLessThanOrEqual(2000);
     });
 
-    it('concurrency-bound, trickle vs backlog: every trickle job starts within two job durations of its push', async () => {
+    it('concurrency-bound trickle vs backlog: trickle jobs start within two job durations', async () => {
         const { clock, starts, queues } = setup(['a', 'b'], 2, 1000, 100);
         const backlog = pushBacklog(clock, queues.a, 500);
         const count = await clock.settle(pushTrickle(clock, queues.b, 300, 20_000));
@@ -184,7 +184,7 @@ describe('fairness of queues on shared buckets', () => {
         expect(Math.max(...trickle.map((start) => start.at - start.pushedAt))).toBeLessThanOrEqual(2 * 100 + 1);
     });
 
-    it('three queues, window-bound: each gets a fair share', async () => {
+    it('three queues, window-bound: splits fairly', async () => {
         const names = ['a', 'b', 'c'];
         const { clock, starts, queues } = setup(names, 10, 6, 10);
         await clock.settle(Promise.all(names.map((name) => pushBacklog(clock, queues[name], 60))));

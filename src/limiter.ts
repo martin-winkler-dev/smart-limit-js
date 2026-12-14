@@ -296,7 +296,7 @@ function createConfiguredLimiter<J, D>(
             return;
         }
         if (lock.status === 'waiting') {
-            // Stop run when lock outlasts maxWaitMs without succeeding probe.
+            // Stop run when lock outlasts maxWaitMs without a successful probe.
             markSourceDone(run);
             const isNothingLeft = run.queue.length === 0 && !run.isFetching && run.isSourceEmpty;
             const lockedMs = clock.now() - lock.lockedSince;
@@ -323,7 +323,11 @@ function createConfiguredLimiter<J, D>(
                 return;
             }
         }
-        while (!run.isStopping && run.controllers.size < options.concurrency && lock.status !== 'retrying') {
+        while (
+            !run.isStopping &&
+            run.controllers.size + run.finishing < options.concurrency &&
+            lock.status !== 'retrying'
+        ) {
             const now = clock.now();
             if (run.isClockFailed) {
                 // Time is stale; the deferred clock failure ends the run.
@@ -332,17 +336,17 @@ function createConfiguredLimiter<J, D>(
             const index = run.queue.findIndex((queued) => queued.retryAt <= now && !queued.isHookPending);
             if (index !== -1) {
                 const queued = run.queue[index];
+                if (queued.costError) {
+                    // Deferred INVALID_COST from fetch; fail here where a slot is free to hold.
+                    run.queue.splice(index, 1);
+                    void failWithoutAttempt(run, queued, queued.costError);
+                    continue;
+                }
                 const reservation = tryReserveBuckets(buckets, queued.cost, now);
                 if (!reservation.ok) {
                     if (reservation.error.code === 'COST_EXCEEDS_LIMIT') {
                         run.queue.splice(index, 1);
-                        void finishJob(
-                            run,
-                            queued,
-                            { ok: false, status: 'failed', error: reservation.error },
-                            queued.cost,
-                            0,
-                        );
+                        void failWithoutAttempt(run, queued, reservation.error);
                         continue;
                     }
                     failRun(run, reservation.error);
@@ -374,7 +378,7 @@ function createConfiguredLimiter<J, D>(
             const isSlotFree =
                 lock.status === 'waiting'
                     ? hookPending === 0
-                    : run.controllers.size + hookPending < options.concurrency;
+                    : run.controllers.size + run.finishing + hookPending < options.concurrency;
             if (!isSlotFree) {
                 scheduleWakeUp(run, now, Number.POSITIVE_INFINITY);
                 break;
@@ -445,7 +449,7 @@ function createConfiguredLimiter<J, D>(
         }
     }
 
-    /** Checks if any job can start before scheduled wake-up. */
+    /** Returns true when no job can start before scheduled wake-up. */
     function isNextStartKnown(run: RunState<J>, delayMs: number): boolean {
         const canFetch = !run.isSourceEmpty && run.queue.length < options.maxBufferSize;
         return (
@@ -481,6 +485,7 @@ function createConfiguredLimiter<J, D>(
         const queued: QueuedJob<J> = {
             job,
             cost: { requests: 1, ...validCost },
+            costError: undefined,
             attempts: 0,
             failures: 0,
             backoffFailures: 0,
@@ -500,13 +505,14 @@ function createConfiguredLimiter<J, D>(
             return;
         }
         if (!validCost) {
-            void finishJob(
-                run,
-                queued,
-                { ok: false, status: 'failed', error: createLimiterError('INVALID_COST', cost) },
-                queued.cost,
-                0,
-            );
+            const error = createLimiterError('INVALID_COST', cost);
+            if (options.holdSlotUntilJobDone) {
+                // Defer failure to dispatch where a slot is free to hold.
+                queued.costError = error;
+                run.queue.push(queued);
+            } else {
+                void failWithoutAttempt(run, queued, error);
+            }
         } else {
             run.queue.push(queued);
         }
@@ -571,9 +577,15 @@ function createConfiguredLimiter<J, D>(
         if (exceededWaitMs !== undefined) {
             stopForMaxWait(run, exceededWaitMs);
         }
+        const willRetry = outcome === undefined && !run.isStopping && !run.releaseRequested.has(queued.job);
+        // Hold slot until onJobDone settles when attempt ends job.
+        const isSlotHeld = options.holdSlotUntilJobDone && !willRetry;
+        if (isSlotHeld) {
+            run.finishing++;
+        }
         // Defer dispatch to yield to limiters sharing capacity.
         wakeSoon(run);
-        const info: AttemptInfo = { attempt: queued.attempts, cost: actualCost, durationMs };
+        const info: AttemptInfo = { attempt: queued.attempts, cost: actualCost, durationMs, willRetry };
         await callHookSafely('onAttempt', () => options.onAttempt(queued.job, result, info), {
             job: logJob(queued.job),
             result,
@@ -592,6 +604,11 @@ function createConfiguredLimiter<J, D>(
             } else {
                 wakeSoon(run);
             }
+        }
+        if (isSlotHeld) {
+            run.finishing--;
+            // Freed slot: dispatch or fetch without waiting for unrelated timer.
+            wakeSoon(run);
         }
         run.pending--;
         resolveIfFinished(run);
@@ -670,8 +687,8 @@ function createConfiguredLimiter<J, D>(
     /**
      * **Determines job-specific terminal outcome or schedules individual retry.**
      *
-     * - `retry_backoff` budget: single delay and sum of all delays of job must fit `maxWaitMs`
-     * - attempt durations, slot or bucket waits and global lock time do not count toward budget
+     * - `retry_backoff` budget: each delay and cumulative job delays must fit `maxWaitMs`
+     * - attempt durations, slot/bucket waits, and global lock time do not count toward budget
      */
     function decideJobOutcome(
         run: RunState<J>,
@@ -797,7 +814,7 @@ function createConfiguredLimiter<J, D>(
         } else {
             run.released++;
         }
-        const info: AttemptInfo = { attempt: queued.attempts, cost: actualCost, durationMs };
+        const info: AttemptInfo = { attempt: queued.attempts, cost: actualCost, durationMs, willRetry: false };
         await callHookSafely('onJobDone', () => options.onJobDone(queued.job, outcome, info), {
             job: logJob(queued.job),
             outcome,
@@ -805,6 +822,20 @@ function createConfiguredLimiter<J, D>(
         });
         run.pending--;
         resolveIfFinished(run);
+    }
+
+    /** Fails job without attempt; holds slot until `onJobDone` settles if `holdSlotUntilJobDone` is set. */
+    async function failWithoutAttempt(run: RunState<J>, queued: QueuedJob<J>, error: LimiterError): Promise<void> {
+        const isSlotHeld = options.holdSlotUntilJobDone;
+        if (isSlotHeld) {
+            run.finishing++;
+        }
+        await finishJob(run, queued, { ok: false, status: 'failed', error }, queued.cost, 0);
+        if (isSlotHeld) {
+            run.finishing--;
+            // Freed slot: dispatch or fetch without waiting for unrelated timer.
+            wakeSoon(run);
+        }
     }
 
     /** Initiates limiter shutdown; releases buffered jobs and awaits active attempts. */
@@ -887,7 +918,7 @@ function createConfiguredLimiter<J, D>(
     /**
      * **Fails current run after clock failure**: once per run, with `CLOCK_FAILED`.
      *
-     * - run error set at once, so run also reports failure when it ends before the deferred stop
+     * - sets run error immediately so run still reports failure if it ends before deferred stop
      * - stop deferred to microtask: clock is read in the middle of dispatch and settle code, which must finish first
      * - no run active: logs only
      */

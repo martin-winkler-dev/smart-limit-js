@@ -77,7 +77,7 @@ describe('callSafely', () => {
         expect(result).toEqual({ ok: true, data: promise });
     });
 
-    it('hands the rejection of a returned promise to onRejected', async () => {
+    it('forwards returned promise rejection to onRejected', async () => {
         const error = new Error('later');
         const rejections: unknown[] = [];
         const result = callSafely(

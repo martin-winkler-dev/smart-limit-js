@@ -53,7 +53,7 @@ describe('callProcessJob', () => {
     });
 
     it.each(['backoff_global', 'retry_backoff', 'retry_immediate', 'fatal'] as const)(
-        'keeps a valid %s error and its valid usage and retryAfterMs',
+        'preserves valid %s error with usage and retryAfterMs',
         async (type) => {
             const error: JobError = {
                 type,
@@ -74,21 +74,27 @@ describe('callProcessJob', () => {
         expect(!result.ok && 'usage' in result.error).toBe(false);
     });
 
-    it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, '100'])('drops retryAfterMs = %p', async (retryAfterMs) => {
-        const { promise } = run(() => ({ ok: false, error: { type: 'backoff_global', message: 'm', retryAfterMs } }));
-        const result = await promise;
-        expect(result).toEqual({ ok: false, error: { type: 'backoff_global', message: 'm' } });
-        expect(!result.ok && 'retryAfterMs' in result.error).toBe(false);
-    });
+    it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, '100'])(
+        'drops invalid retryAfterMs = %p',
+        async (retryAfterMs) => {
+            const { promise } = run(() => ({
+                ok: false,
+                error: { type: 'backoff_global', message: 'm', retryAfterMs },
+            }));
+            const result = await promise;
+            expect(result).toEqual({ ok: false, error: { type: 'backoff_global', message: 'm' } });
+            expect(!result.ok && 'retryAfterMs' in result.error).toBe(false);
+        },
+    );
 
-    it('coerces the message to a string', async () => {
+    it('coerces error message to string', async () => {
         const numeric = run(() => ({ ok: false, error: { type: 'fatal', message: 404 } }));
         expect(await numeric.promise).toEqual({ ok: false, error: { type: 'fatal', message: '404' } });
         const missing = run(() => ({ ok: false, error: { type: 'fatal' } }));
         expect(await missing.promise).toEqual({ ok: false, error: { type: 'fatal', message: '' } });
     });
 
-    it('turns a sync throw into a fatal PROCESS_JOB_THREW', async () => {
+    it('converts sync throw to fatal PROCESS_JOB_THREW', async () => {
         const thrown = new Error('boom');
         const { promise } = run(() => {
             throw thrown;
@@ -96,7 +102,7 @@ describe('callProcessJob', () => {
         expect(await promise).toEqual(failure('fatal', 'PROCESS_JOB_THREW', thrown));
     });
 
-    it('turns a rejection into a fatal PROCESS_JOB_THREW', async () => {
+    it('converts rejection to fatal PROCESS_JOB_THREW', async () => {
         const { promise } = run(() => Promise.reject('nope'));
         expect(await promise).toEqual(failure('fatal', 'PROCESS_JOB_THREW', 'nope'));
     });
@@ -142,11 +148,11 @@ describe('callProcessJob', () => {
                 },
             },
         ],
-    ])('turns a result with %s into a fatal INVALID_RESULT instead of throwing', async (_label, value) => {
+    ])('converts result with %s to fatal INVALID_RESULT instead of throwing', async (_label, value) => {
         expect(await run(() => value).promise).toEqual(failure('fatal', 'INVALID_RESULT', value));
     });
 
-    it('turns a result that throws while read after a timeout into retry_backoff TIMEOUT', async () => {
+    it('converts unreadable result after timeout to retry_backoff TIMEOUT', async () => {
         const value = { ok: false, error: { type: 'retry_backoff', message: Object.create(null) } };
         const { clock, promise } = run(
             (_job, context) =>
@@ -164,7 +170,7 @@ describe('callProcessJob', () => {
         expect(!result.ok && 'cause' in result.error).toBe(false);
     });
 
-    it('passes the job, attempt and an unaborted signal', async () => {
+    it('passes job, attempt, and unaborted signal', async () => {
         const calls: [string, number, boolean][] = [];
         const { promise } = run(
             (job, context) => {
@@ -177,7 +183,7 @@ describe('callProcessJob', () => {
         expect(calls).toEqual([['job-1', 3, false]]);
     });
 
-    it('aborts the signal with TimeoutError on timeout and turns a fatal/throw/invalid result into retry_backoff TIMEOUT', async () => {
+    it('aborts with TimeoutError on timeout and maps fatal result to retry_backoff TIMEOUT', async () => {
         let signal: AbortSignal | undefined;
         const fatalError = { type: 'fatal' as const, message: 'aborted' };
         const { clock, promise } = run(
@@ -204,7 +210,7 @@ describe('callProcessJob', () => {
         expect((signal!.reason as DOMException).message).toBe(ERROR_CODES.TIMEOUT);
     });
 
-    it('keeps the usage of a fatal result after timeout on the TIMEOUT failure', async () => {
+    it('preserves usage from post-timeout fatal result on TIMEOUT error', async () => {
         const fatalError = {
             type: 'fatal' as const,
             message: 'aborted',
@@ -229,7 +235,7 @@ describe('callProcessJob', () => {
         });
     });
 
-    it('returns a late ok: true when processJob ignores the timeout abort and succeeds', async () => {
+    it('returns late success when processJob ignores timeout abort', async () => {
         const clock = createFakeClock();
         function processJob() {
             return new Promise<JobResult<string>>((resolve) => {
@@ -247,7 +253,7 @@ describe('callProcessJob', () => {
         expect(await promise).toEqual({ ok: true, data: 'late', usage: { tokens: 42 } });
     });
 
-    it('returns the wrapper error when processJob returns a non-fatal error after timeout', async () => {
+    it('keeps non-fatal error returned after timeout', async () => {
         const wrapperError: JobError = {
             type: 'backoff_global',
             message: 'custom timeout backoff',
@@ -264,7 +270,7 @@ describe('callProcessJob', () => {
         expect(await promise).toEqual({ ok: false, error: wrapperError });
     });
 
-    it('preserves a pre-existing stop abort reason when timeout fires later', async () => {
+    it('preserves pre-existing abort reason if timeout fires later', async () => {
         const controller = new AbortController();
         const stopReason = new DOMException('The limiter was stopped.', 'AbortError');
         const { clock, promise } = run(
@@ -283,7 +289,7 @@ describe('callProcessJob', () => {
         expect(controller.signal.reason).toBe(stopReason);
     });
 
-    it('clears the timeout when processJob finishes first', async () => {
+    it('clears timeout when processJob finishes early', async () => {
         const fakeClock = createFakeClock();
         const cleared: unknown[] = [];
         let started: unknown;

@@ -37,7 +37,7 @@ describe('resolveOptions', () => {
         });
     });
 
-    it('defaults maxBufferSize to concurrency and keeps a given value', () => {
+    it('defaults maxBufferSize to concurrency and keeps explicit values', () => {
         const byDefault = resolveOptions({ ...BASE, concurrency: 3 });
         expect(byDefault.ok && byDefault.data.maxBufferSize).toBe(3);
         const unset = resolveOptions({ ...BASE, concurrency: 3, maxBufferSize: undefined } as unknown as typeof BASE);
@@ -64,7 +64,7 @@ describe('resolveOptions', () => {
         expect(typeof DEFAULT_OPTIONS.clock.now()).toBe('number');
     });
 
-    it('keeps given values and does not add timeoutMs', () => {
+    it('keeps explicit values and omits timeoutMs when unset', () => {
         const clock = createFakeClock();
         const buckets = [createBucket()];
         const result = resolveOptions({ ...BASE, concurrency: 2, maxRetries: 0, clock, buckets, timeoutMs: 500 });
@@ -128,7 +128,7 @@ describe('resolveOptions', () => {
         expect(causeOf({ ...BASE, [key]: value })).toBe(cause);
     });
 
-    it('accepts concurrency Infinity for no cap; maxBufferSize then defaults to Infinity, a given one stays', () => {
+    it('accepts concurrency Infinity, defaulting maxBufferSize to Infinity unless set', () => {
         const unbounded = resolveOptions({ ...BASE, concurrency: Number.POSITIVE_INFINITY });
         expect(unbounded.ok && unbounded.data.concurrency).toBe(Number.POSITIVE_INFINITY);
         expect(unbounded.ok && unbounded.data.maxBufferSize).toBe(Number.POSITIVE_INFINITY);
@@ -156,14 +156,14 @@ describe('resolveOptions', () => {
         expect(causeOf({ ...BASE, [key]: value })).toBe(`${key} must be a finite number >= 0`);
     });
 
-    it('rejects a negative maxWaitMs but allows Infinity and 0', () => {
+    it('rejects negative or NaN maxWaitMs, allows 0 and Infinity', () => {
         expect(causeOf({ ...BASE, maxWaitMs: -1 })).toBe('maxWaitMs must be a number >= 0 (Infinity allowed)');
         expect(causeOf({ ...BASE, maxWaitMs: Number.NaN })).toBe('maxWaitMs must be a number >= 0 (Infinity allowed)');
         expect(resolveOptions({ ...BASE, maxWaitMs: Number.POSITIVE_INFINITY }).ok).toBe(true);
         expect(resolveOptions({ ...BASE, maxWaitMs: 0 }).ok).toBe(true);
     });
 
-    it('requires a positive timeoutMs that fits a timer', () => {
+    it('requires positive timeoutMs fitting a 32-bit timer', () => {
         // Values above 2^31 - 1 overflow 32-bit signed timer integer.
         for (const timeoutMs of [-5, Number.NaN, Number.NEGATIVE_INFINITY, 2_147_483_648, 3_000_000_000, true, '500']) {
             expect(causeOf({ ...BASE, timeoutMs })).toBe(
@@ -180,7 +180,7 @@ describe('resolveOptions', () => {
         expect(result.ok && 'timeoutMs' in result.data).toBe(false);
     });
 
-    it('requires subscribe to be a function when a bucket has one', () => {
+    it('requires bucket.subscribe to be a function when provided', () => {
         expect(causeOf({ ...BASE, buckets: [{ ...createBucket(), subscribe: true }] })).toBe(
             'buckets[0].subscribe must be a function',
         );
@@ -211,7 +211,7 @@ describe('resolveOptions', () => {
         );
     });
 
-    it('rejects a requests limit below 1, which no job could ever fit, but not other units below 1', () => {
+    it('rejects requests limit below 1 but allows other units below 1', () => {
         for (const bucket of [createSlidingWindow({ perMs: 1_000, requests: 0.5 }), createRPM(0.5)]) {
             expect(causeOf({ ...BASE, buckets: [bucket] })).toBe('buckets[0] is invalid: requests must be at least 1');
         }
@@ -227,7 +227,7 @@ describe('resolveOptions', () => {
         expect(causeOf({ processJob: 1, fetchJob: 1 })).toBe('fetchJob must be a function');
     });
 
-    it('validates and uses the same values: options inherited from a prototype count, unknown keys are left out', () => {
+    it('reads inherited prototype options and strips unknown keys', () => {
         const fromPrototype = Object.assign(Object.create({ fetchJob, processJob, concurrency: 3 }), { extra: 1 });
         expect(resolveOptions(fromPrototype)).toEqual({
             ok: true,
@@ -235,7 +235,7 @@ describe('resolveOptions', () => {
         });
     });
 
-    it('reads each option once, so a getter cannot pass validation and then return something else', () => {
+    it('reads each option getter only once', () => {
         let reads = 0;
         const options = {
             ...BASE,
@@ -249,7 +249,7 @@ describe('resolveOptions', () => {
         expect(reads).toBe(1);
     });
 
-    it('reports an option that throws while it is read as INVALID_CONFIG', () => {
+    it('reports throwing option getter as INVALID_CONFIG', () => {
         const error = new Error('getter failed');
         const options = {
             ...BASE,
@@ -258,5 +258,18 @@ describe('resolveOptions', () => {
             },
         };
         expect(causeOf(options)).toBe(error);
+    });
+
+    it('defaults holdSlotUntilJobDone to false and keeps true', () => {
+        expect(DEFAULT_OPTIONS.holdSlotUntilJobDone).toBe(false);
+        expect(resolveOptions(BASE)).toMatchObject({ ok: true, data: { holdSlotUntilJobDone: false } });
+        expect(resolveOptions({ ...BASE, holdSlotUntilJobDone: true })).toMatchObject({
+            ok: true,
+            data: { holdSlotUntilJobDone: true },
+        });
+    });
+
+    it.each([1, 'true', null, {}])('rejects holdSlotUntilJobDone = %p', (holdSlotUntilJobDone) => {
+        expect(causeOf({ ...BASE, holdSlotUntilJobDone })).toBe('holdSlotUntilJobDone must be a boolean');
     });
 });

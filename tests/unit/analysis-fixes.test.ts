@@ -49,7 +49,7 @@ function sleep(clock: FakeClock, ms: number) {
     return new Promise<void>((resolve) => clock.setTimeout(resolve, ms));
 }
 
-/** Creates a bucket returning WAIT_FOR_CHANGE for token costs and zero otherwise. */
+/** Bucket returning WAIT_FOR_CHANGE for token costs, 0 otherwise. */
 function createTokenGate(): Bucket {
     return createBucket({
         getWaitMs: (cost) => (cost.tokens ? WAIT_FOR_CHANGE : 0),
@@ -58,7 +58,7 @@ function createTokenGate(): Bucket {
 }
 
 describe('3.1 hook order when a backoff_global exceeds maxWaitMs', () => {
-    it('3b: calls onAttempt before onJobDone, with the real cost and duration', async () => {
+    it('3b: calls onAttempt before onJobDone with settled cost and duration', async () => {
         const clock = createFakeClock();
         const events: string[] = [];
         const infos: unknown[] = [];
@@ -85,10 +85,10 @@ describe('3.1 hook order when a backoff_global exceeds maxWaitMs', () => {
         const result = await clock.settle(limiter.start());
         expect(result.ok && result.data).toEqual({ done: 0, failed: 0, released: 1, stoppedBy: 'max_wait_exceeded' });
         expect(events).toEqual(['attempt 1', 'done 1 released MAX_WAIT_EXCEEDED']);
-        expect(infos).toEqual([{ attempt: 1, cost: { requests: 1, tokens: 7 }, durationMs: 300 }]);
+        expect(infos).toEqual([{ attempt: 1, cost: { requests: 1, tokens: 7 }, durationMs: 300, willRetry: false }]);
     });
 
-    it('3c: a straggler over budget releases the buffered probe first, then gets its own onAttempt and onJobDone', async () => {
+    it('3c: straggler over budget releases buffered probe first, then runs its own hooks', async () => {
         const clock = createFakeClock();
         const events: string[] = [];
         const infos: [number, unknown][] = [];
@@ -114,14 +114,14 @@ describe('3.1 hook order when a backoff_global exceeds maxWaitMs', () => {
         expect(events).toEqual(['attempt 1', 'done 1 MAX_WAIT_EXCEEDED', 'attempt 2', 'done 2 MAX_WAIT_EXCEEDED']);
         expect(infos).toEqual([
             // Job 1 attempt info is preserved on release.
-            [1, { attempt: 1, cost: { requests: 1 }, durationMs: 100 }],
-            [2, { attempt: 1, cost: { requests: 1 }, durationMs: 200 }],
+            [1, { attempt: 1, cost: { requests: 1 }, durationMs: 100, willRetry: false }],
+            [2, { attempt: 1, cost: { requests: 1 }, durationMs: 200, willRetry: false }],
         ]);
     });
 });
 
 describe('3.2 runAll forwards onJobDone', () => {
-    it('calls the caller onJobDone per item with the original job, and still returns all outcomes', async () => {
+    it('calls caller onJobDone per item with original job and returns all outcomes', async () => {
         const clock = createFakeClock();
         const seen: [string, string, number][] = [];
         const result = await clock.settle(
@@ -141,7 +141,7 @@ describe('3.2 runAll forwards onJobDone', () => {
         expect(result.ok && result.data.map((item) => item.status)).toEqual(['done', 'failed']);
     });
 
-    it('still records the outcome when the caller onJobDone throws, and rejects a non-function', async () => {
+    it('records outcome when onJobDone throws and rejects non-function onJobDone', async () => {
         const result = await runAll([{ job: 1 }], {
             processJob: () => ({ ok: true, data: 1 }),
             onJobDone: () => {
@@ -158,7 +158,7 @@ describe('3.2 runAll forwards onJobDone', () => {
 });
 
 describe('3.4 HOOK_FAILED names the job', () => {
-    it('logs the job, outcome or result, info and error for a throwing onAttempt and onJobDone', async () => {
+    it('logs job, result/outcome, info, and error when onAttempt or onJobDone throws', async () => {
         const logs: LogEntry[] = [];
         const boom = new Error('db down');
         await createLimiter<number, number>({
@@ -173,7 +173,7 @@ describe('3.4 HOOK_FAILED names the job', () => {
             log: (entry) => logs.push(entry),
         }).start();
         const failures = logs.filter((entry) => entry.code === 'HOOK_FAILED');
-        const info = { attempt: 1, cost: { requests: 1 }, durationMs: expect.any(Number) };
+        const info = { attempt: 1, cost: { requests: 1 }, durationMs: expect.any(Number), willRetry: false };
         expect(failures.map((entry) => [entry.message, entry.data])).toEqual([
             ['onAttempt threw.', { job: 1, result: { ok: true, data: 5 }, info, error: boom }],
             ['onJobDone threw.', { job: 1, outcome: { ok: true, status: 'done', data: 5 }, info, error: boom }],
@@ -198,12 +198,12 @@ describe('3.5 limits reached during a stop', () => {
                 outcomes.push(`${outcome.status} ${outcome.ok ? '' : outcome.error.code}`);
             },
         });
-        // Stop during active attempt so result arrives during stopping phase.
+        // Stop mid-attempt so result arrives while stopping.
         clock.setTimeout(() => void limiter.stop(), 500);
         return clock.settle(limiter.start()).then(() => outcomes);
     }
 
-    it('fails a job that used its last retry, instead of releasing it with a fresh budget', async () => {
+    it('fails job that used its last retry instead of releasing it', async () => {
         const outcomes = await stopWhileFailing(
             { ok: false, error: { type: 'retry_immediate', message: 'x' } },
             { maxRetries: 0 },
@@ -219,7 +219,7 @@ describe('3.5 limits reached during a stop', () => {
         expect(outcomes).toEqual(['failed MAX_WAIT_EXCEEDED']);
     });
 
-    it('still releases a job that would only retry', async () => {
+    it('releases job that still has retries left', async () => {
         const outcomes = await stopWhileFailing(
             { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 100 } },
             {},
@@ -228,7 +228,7 @@ describe('3.5 limits reached during a stop', () => {
     });
 });
 
-describe('4.2 / 4.5 wake() only restarts after an empty run, and returns the status', () => {
+describe('4.2 / 4.5 wake() restarts only after empty run and returns status', () => {
     it('starts before the first run and after an empty run', async () => {
         const clock = createFakeClock();
         let fetches = 0;
@@ -255,7 +255,7 @@ describe('4.2 / 4.5 wake() only restarts after an empty run, and returns the sta
         expect(fetches).toBe(2);
     });
 
-    it('stays idle after stop() and after an error until start() is called', async () => {
+    it('stays idle after stop() or error until start() is called', async () => {
         const clock = createFakeClock();
         let isBroken = false;
         const limiter = createLimiter<number, number>({
@@ -283,7 +283,7 @@ describe('4.2 / 4.5 wake() only restarts after an empty run, and returns the sta
         expect(limiter.wake().state).toBe('running');
     });
 
-    it('does not lease and release a job on every wake() after a bucket max_wait_exceeded', async () => {
+    it('does not fetch and release on wake() after bucket max_wait_exceeded', async () => {
         const clock = createFakeClock();
         const jobs = source(5);
         const released: number[] = [];
@@ -314,7 +314,7 @@ describe('4.2 / 4.5 wake() only restarts after an empty run, and returns the sta
         expect(released).toEqual([1]);
     });
 
-    it('returns the idle status of an invalid limiter', () => {
+    it('returns idle status for invalid limiter', () => {
         expect(createLimiter({} as never).wake()).toEqual({
             state: 'idle',
             running: 0,
@@ -325,8 +325,8 @@ describe('4.2 / 4.5 wake() only restarts after an empty run, and returns the sta
     });
 });
 
-describe('5.2 a wait for a change does not hide a timed wait over maxWaitMs', () => {
-    it('stops at once when a buffered job waits for a change and about 24 h for a daily bucket', async () => {
+describe('5.2 WAIT_FOR_CHANGE does not mask timed wait over maxWaitMs', () => {
+    it('stops immediately when buffered job waits on both WAIT_FOR_CHANGE and daily bucket', async () => {
         const clock = createFakeClock();
         const released: string[] = [];
         const limiter = createLimiter<number, number>({
@@ -345,7 +345,7 @@ describe('5.2 a wait for a change does not hide a timed wait over maxWaitMs', ()
         expect(clock.now()).toBe(0);
     });
 
-    it('stops at once in the pre-fetch check, too', async () => {
+    it('stops immediately in pre-fetch check', async () => {
         const clock = createFakeClock();
         const gate = createBucket({ getWaitMs: () => WAIT_FOR_CHANGE, subscribe: () => () => {} });
         const daily = createBucket({ getWaitMs: () => 86_400_000 });
@@ -367,12 +367,12 @@ describe('5.2 a wait for a change does not hide a timed wait over maxWaitMs', ()
 });
 
 describe('5.3 bucket waits of a buffered job never add up', () => {
-    /** Creates a bucket yielding sequential wait times for costs with special. */
+    /** Bucket yielding sequential waits for costs with `special`. */
     function createScriptedBucket(waits: number[]): Bucket {
         return createBucket({ getWaitMs: (cost) => (cost.special ? (waits.shift() ?? 0) : 0) });
     }
 
-    it('keeps waiting while each single wait fits maxWaitMs, even when they add up to more than it', async () => {
+    it('keeps waiting when each single wait fits maxWaitMs despite larger total', async () => {
         const clock = createFakeClock();
         const outcomes: string[] = [];
         const limiter = createLimiter<number, number>({
@@ -386,13 +386,12 @@ describe('5.3 bucket waits of a buffered job never add up', () => {
             },
         });
         const result = await clock.settle(limiter.start());
-        // Four 400 ms waits total 1600 ms without any single wait exceeding maxWaitMs (1000 ms).
         expect(result.ok && result.data).toEqual({ done: 1, failed: 0, released: 0, stoppedBy: 'empty' });
         expect(clock.now()).toBe(1_600);
         expect(outcomes).toEqual(['done']);
     });
 
-    it('stops at the first single wait over maxWaitMs, also after shorter ones', async () => {
+    it('stops at first single wait over maxWaitMs even after shorter waits', async () => {
         const clock = createFakeClock();
         const outcomes: string[] = [];
         const limiter = createLimiter<number, number>({
@@ -412,8 +411,8 @@ describe('5.3 bucket waits of a buffered job never add up', () => {
     });
 });
 
-describe('5.4 the backoff exponent counts retry_backoff failures only', () => {
-    it('waits retryDelayMs after three retry_immediate failures and a first retry_backoff', async () => {
+describe('5.4 backoff exponent counts retry_backoff failures only', () => {
+    it('uses base retryDelayMs on first retry_backoff after retry_immediate failures', async () => {
         const clock = createFakeClock();
         const starts: number[] = [];
         const limiter = createLimiter<number, number>({
@@ -456,8 +455,8 @@ describe('5.8 buckets are copied', () => {
     });
 });
 
-describe('5.9 a throwing clock in callProcessJob', () => {
-    it('runs without a timeout when clock.setTimeout throws, and ignores a throwing clearTimeout', async () => {
+describe('5.9 throwing clock in callProcessJob', () => {
+    it('runs without timeout when setTimeout throws and ignores throwing clearTimeout', async () => {
         const fake = createFakeClock();
         const throwingSet: Clock = {
             now: fake.now,

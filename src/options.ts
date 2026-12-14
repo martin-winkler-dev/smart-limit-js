@@ -44,6 +44,7 @@ export const DEFAULT_OPTIONS = {
     maxWaitMs: 15 * 60_000,
     onAttempt: doNothing,
     onJobDone: doNothing,
+    holdSlotUntilJobDone: false,
     clock: SYSTEM_CLOCK,
 } satisfies Omit<ResolvedLimiterOptions<unknown, unknown>, 'fetchJob' | 'processJob' | 'maxBufferSize'>;
 
@@ -61,6 +62,7 @@ const OPTION_KEYS: Record<keyof LimiterOptions<unknown, unknown>, true> = {
     timeoutMs: true,
     onAttempt: true,
     onJobDone: true,
+    holdSlotUntilJobDone: true,
     log: true,
     clock: true,
 };
@@ -156,7 +158,7 @@ function findInvalidOption(options: unknown): string | undefined {
             return `${key} must be a finite number >= 0`;
         }
     }
-    const { maxBufferSize, maxWaitMs, timeoutMs, clock, buckets } = options;
+    const { maxBufferSize, maxWaitMs, timeoutMs, holdSlotUntilJobDone, clock, buckets } = options;
     if (maxBufferSize !== undefined && !isCount(maxBufferSize)) {
         return 'maxBufferSize must be an integer >= 1 or Infinity';
     }
@@ -165,6 +167,9 @@ function findInvalidOption(options: unknown): string | undefined {
     }
     if (!isDisabledTimeout(timeoutMs) && !(isFiniteNonNegative(timeoutMs) && timeoutMs <= MAX_TIMER_MS)) {
         return `timeoutMs must be a positive number <= ${MAX_TIMER_MS}, or 0, false or Infinity to disable it`;
+    }
+    if (holdSlotUntilJobDone !== undefined && typeof holdSlotUntilJobDone !== 'boolean') {
+        return 'holdSlotUntilJobDone must be a boolean';
     }
     if (clock !== undefined && !(isObject(clock) && CLOCK_METHODS.every((name) => typeof clock[name] === 'function'))) {
         return `clock must have ${CLOCK_METHODS.join(', ')}`;

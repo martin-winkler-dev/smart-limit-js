@@ -27,8 +27,8 @@ const JOB_ERROR_TYPES: ReadonlySet<unknown> = new Set<JobErrorType>([
  *
  * - always resolves to well-formed `JobResult`; throws or malformed results map to `fatal`
  * - on timeout, aborts signal with `TimeoutError` and waits for execution to settle
- * - late `ok: true` or non-fatal wrapper errors preserved on timeout; throws/fatals become `TIMEOUT`
- * - `onSettled` called immediately when promise settles to distinguish pre/post-result aborts
+ * - on timeout, preserves late `ok: true` or non-fatal errors; throws, invalid results, and fatals become `TIMEOUT`
+ * - `onSettled` fires as soon as `processJob` settles (distinguishes pre- vs post-result aborts)
  */
 export async function callProcessJob<J, D>(
     options: Pick<ResolvedLimiterOptions<J, D>, 'processJob' | 'timeoutMs' | 'clock'>,
@@ -84,7 +84,7 @@ export async function callProcessJob<J, D>(
 // --- 3. Private Functions
 // -------------------------------------------------------------------
 
-/** Safely validates job result; maps reader throws to fatal `INVALID_RESULT`. */
+/** Safely validates job result; maps property-access throws to fatal `INVALID_RESULT`. */
 function validateJobResult<D>(value: unknown): JobResult<D> {
     const validated = callSafely(() => checkJobResult<D>(value));
     return validated.ok ? validated.data : createJobFailure('fatal', 'INVALID_RESULT', value);

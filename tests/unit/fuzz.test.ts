@@ -12,7 +12,7 @@ import {
 } from '../../src/index.js';
 import { createFakeClock, type FakeClock } from '../../src/testing.js';
 
-/** Seeded linear congruential generator (LCG) for reproducible runs. */
+/** Seeded LCG PRNG for reproducible runs. */
 function createRandom(seed: number): () => number {
     let state = seed;
     return () => {
@@ -33,8 +33,8 @@ function sleep(clock: FakeClock, ms: number, signal?: AbortSignal) {
 
 const ERROR_TYPES: JobErrorType[] = ['backoff_global', 'retry_backoff', 'retry_immediate', 'fatal'];
 
-/** Executes single randomized run with varied limits, outcomes, and mid-run stops. */
-async function runRandomScenario(seed: number): Promise<string[]> {
+/** Runs single randomized scenario with varied limits, outcomes, and mid-run stops. */
+async function runRandomScenario(seed: number, isSlotHeld = false): Promise<string[]> {
     const random = createRandom(seed);
     function pick(max: number) {
         return Math.floor(random() * max);
@@ -52,6 +52,21 @@ async function runRandomScenario(seed: number): Promise<string[]> {
     let fetched = 0;
     let fetching = 0;
     let running = 0;
+    // Active onJobDone calls started before stopping.
+    let holding = 0;
+    // Skip PRNG draw outside held mode to preserve default seed sequence.
+    const maxBufferSize = isSlotHeld ? concurrency + 1 + pick(3) : concurrency;
+    function checkBound(): void {
+        if (running + holding > concurrency) {
+            problems.push(`${running} attempts and ${holding} onJobDone calls with concurrency ${concurrency}`);
+        }
+        const { buffered } = limiter.getStatus();
+        if (running + holding + buffered > concurrency + maxBufferSize) {
+            problems.push(
+                `${running} attempts, ${holding} onJobDone calls and ${buffered} buffered with concurrency ${concurrency} and maxBufferSize ${maxBufferSize}`,
+            );
+        }
+    }
     const limiter = createLimiter<number, number>({
         clock,
         concurrency,
@@ -61,23 +76,34 @@ async function runRandomScenario(seed: number): Promise<string[]> {
         maxRetryDelayMs: 20_000,
         maxWaitMs: random() < 0.2 ? Number.POSITIVE_INFINITY : 30_000 + pick(120_000),
         ...(random() < 0.3 ? { timeoutMs: 500 + pick(3_000) } : {}),
+        ...(isSlotHeld ? { holdSlotUntilJobDone: true, maxBufferSize } : {}),
         fetchJob: async () => {
             fetching++;
             if (fetching > 1) {
                 problems.push('fetchJob called while another fetch was in flight');
             }
             if (random() < 0.3) {
-                await sleep(clock, pick(50));
+                await sleep(clock, pick(isSlotHeld ? 3_000 : 50));
             }
             fetching--;
             if (fetched >= total) {
                 return null;
             }
-            // Token cost up to 1200 forces some jobs to exceed 1000 TPM limit.
+            if (isSlotHeld && random() < 0.15) {
+                return { job: fetched++, cost: { tokens: Number.NaN } };
+            }
+            if (isSlotHeld) {
+                // Small costs keep slots busy; ~10% exceed 1000 TPM.
+                return { job: fetched++, cost: { tokens: random() < 0.1 ? 1_001 + pick(200) : pick(60) } };
+            }
+            // Costs up to 1200 occasionally exceed 1000 TPM.
             return { job: fetched++, cost: { tokens: pick(1_200) } };
         },
         processJob: async (_job, { signal }): Promise<JobResult<number>> => {
             running++;
+            if (isSlotHeld) {
+                checkBound();
+            }
             if (running > concurrency) {
                 problems.push(`${running} attempts running with concurrency ${concurrency}`);
             }
@@ -91,10 +117,21 @@ async function runRandomScenario(seed: number): Promise<string[]> {
             return { ok: false, error: { type, message: type, ...retryAfterMs } };
         },
         onJobDone: async (job) => {
+            const isHolding = isSlotHeld && limiter.getStatus().state !== 'stopping';
+            if (isHolding) {
+                holding++;
+                checkBound();
+            }
             outcomes.set(job, (outcomes.get(job) ?? 0) + 1);
             if (job === stopInsideAtJob) {
-                // Fire-and-forget stop() to prevent deadlock since limiter awaits onJobDone.
+                // Fire-and-forget stop() to avoid deadlock while limiter awaits onJobDone.
                 void limiter.stop({ abort: random() < 0.5 });
+            }
+            if (isSlotHeld) {
+                await sleep(clock, pick(2_000));
+            }
+            if (isHolding) {
+                holding--;
             }
         },
     });
@@ -191,10 +228,21 @@ async function runOutageScenario(seed: number): Promise<string[]> {
 }
 
 describe('randomized runs (seeded)', () => {
-    it('never hangs, loses, or double-reports a job, and keeps concurrency and serial fetching, also with stop() inside a callback', async () => {
+    it('preserves job accounting, concurrency, and serial fetching across random runs and mid-callback stops', async () => {
         const failing: string[] = [];
         for (let seed = 1; seed <= 400; seed++) {
             const problems = await runRandomScenario(seed);
+            if (problems.length > 0) {
+                failing.push(`seed ${seed}: ${[...new Set(problems)].join('; ')}`);
+            }
+        }
+        expect(failing).toEqual([]);
+    });
+
+    it('keeps in-flight attempts plus onJobDone calls within concurrency with holdSlotUntilJobDone', async () => {
+        const failing: string[] = [];
+        for (let seed = 1; seed <= 400; seed++) {
+            const problems = await runRandomScenario(seed, true);
             if (problems.length > 0) {
                 failing.push(`seed ${seed}: ${[...new Set(problems)].join('; ')}`);
             }

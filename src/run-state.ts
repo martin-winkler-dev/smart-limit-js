@@ -13,6 +13,8 @@ export type QueuedJob<J> = {
     job: J;
     /** Booked bucket cost per attempt. */
     cost: Cost;
+    /** Deferred INVALID_COST error for buffered job; fails at dispatch (holdSlotUntilJobDone). */
+    costError: LimiterError | undefined;
     /** Total attempt count. */
     attempts: number;
     /** Retryable failures checked against maxRetries. */
@@ -21,7 +23,7 @@ export type QueuedJob<J> = {
     backoffFailures: number;
     /** Settled metrics of previous attempt. */
     lastAttempt: { cost: Cost; durationMs: number } | undefined;
-    /** True while previous attempt onAttempt hook executes. */
+    /** True while previous attempt's onAttempt hook executes. */
     isHookPending: boolean;
     /** Retry expiration timestamp; 0 for immediate retry. */
     retryAt: number;
@@ -79,6 +81,8 @@ export type RunState<J> = {
     isWakeQueued: boolean;
     /** Active attempt abort controllers for cancellation on stop. */
     controllers: Set<AbortController>;
+    /** Jobs holding slot until onJobDone settles (after final attempt or pre-attempt failure). */
+    finishing: number;
     /** Abort reason passed to stop({ abort: true }). */
     stopAbortReason: unknown;
     /** Reactive bucket unsubscribe callbacks. */
@@ -119,6 +123,7 @@ export function createRunState<J>(resolve: RunState<J>['resolve']): RunState<J> 
         lockTimer: undefined,
         isWakeQueued: false,
         controllers: new Set(),
+        finishing: 0,
         stopAbortReason: undefined,
         unsubscribers: [],
         releaseRequested: new Set(),

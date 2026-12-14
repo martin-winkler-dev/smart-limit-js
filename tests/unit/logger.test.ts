@@ -32,7 +32,7 @@ describe('createLogger', () => {
         }).not.toThrow();
     });
 
-    it('writes log entries with only level and message when no data is given', () => {
+    it('omits data field when undefined on log entries', () => {
         const { entries, logger } = recordingLogger();
         logger.log('hello');
         expect(entries).toEqual([{ level: 'log', message: 'hello' }]);
@@ -50,14 +50,14 @@ describe('createLogger', () => {
         expect(Object.keys(entries[1]!)).toEqual(['level', 'message', 'data']);
     });
 
-    it('writes warn entries without code', () => {
+    it('omits code field on warn entries', () => {
         const { entries, logger } = recordingLogger();
         logger.warn('careful');
         expect(entries).toEqual([{ level: 'warn', message: 'careful' }]);
         expect(Object.keys(entries[0]!)).toEqual(['level', 'message']);
     });
 
-    it('adds the code to error entries', () => {
+    it('includes code field on error entries', () => {
         const { entries, logger } = recordingLogger();
         logger.error('HOOK_FAILED', 'hook threw');
         logger.error('BUCKET_FAILED', 'bucket threw', { index: 2 });
@@ -75,7 +75,7 @@ describe('createLogger', () => {
         expect(entries).toEqual([{ level: 'log', message: 'x', data: null }]);
     });
 
-    it('swallows errors thrown by the log function', () => {
+    it('swallows errors thrown by log callback', () => {
         let calls = 0;
         const logger = createLogger(() => {
             calls++;

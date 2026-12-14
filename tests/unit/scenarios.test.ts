@@ -32,7 +32,7 @@ type LlmResponse = {
     totalTokens: number;
 };
 
-/** Simulates external job queue database with lease management. */
+/** In-memory job database with lease tracking. */
 function createMockDatabase(count: number, defaultTokens = 100) {
     const rows: DbJobRow[] = Array.from({ length: count }, (_, idx) => ({
         id: idx + 1,
@@ -70,7 +70,6 @@ function createMockDatabase(count: number, defaultTokens = 100) {
                 job.errorCode = outcome.error.code;
                 return;
             }
-            // Return released job to 'open' state in database.
             job.status = 'open';
             job.errorCode = outcome.error.code;
             job.releaseCount++;
@@ -111,8 +110,8 @@ function sleepWithSignal(clock: FakeClock, ms: number, signal: AbortSignal): Pro
     });
 }
 
-describe('End-to-End In-Memory Scenarios', () => {
-    it('Scenario 1: Full LLM pipeline with global 429 outage, single-probe recovery, and mixed error types', async () => {
+describe('end-to-end scenarios', () => {
+    it('handles global 429 outage, single-probe recovery, and mixed errors', async () => {
         const clock = createFakeClock();
         const db = createMockDatabase(10, 200);
         const callLog: { id: number; at: number; attempt: number }[] = [];
@@ -134,7 +133,6 @@ describe('End-to-End In-Memory Scenarios', () => {
                     return { ok: false, error: { type: 'fatal', message: 'aborted' } };
                 }
 
-                // Job 4: fatal error (no retries).
                 if (job.id === 4) {
                     return {
                         ok: false,
@@ -146,7 +144,6 @@ describe('End-to-End In-Memory Scenarios', () => {
                     };
                 }
 
-                // Global 429 outage between 100ms and 2500ms.
                 const now = clock.now();
                 if (now >= 100 && now < globalOutageUntil) {
                     return {
@@ -160,7 +157,6 @@ describe('End-to-End In-Memory Scenarios', () => {
                     };
                 }
 
-                // Job 5: single retry_backoff.
                 if (job.id === 5 && !transientFailedOnce.has(5)) {
                     transientFailedOnce.add(5);
                     return {
@@ -174,7 +170,6 @@ describe('End-to-End In-Memory Scenarios', () => {
                     };
                 }
 
-                // Job 6: single retry_immediate blip.
                 if (job.id === 6 && !immediateFailedOnce.has(6)) {
                     immediateFailedOnce.add(6);
                     return {
@@ -220,7 +215,7 @@ describe('End-to-End In-Memory Scenarios', () => {
         expect(globalOutageUntil).toBe(2_500);
     });
 
-    it('Scenario 2: User stop({ abort: true }) mid-flight releases leased jobs back to open, ignores wake(), and resumes cleanly on start()', async () => {
+    it('releases leased jobs on stop({ abort: true }), ignores wake(), and resumes on start()', async () => {
         const clock = createFakeClock();
         const db = createMockDatabase(6, 100);
 
@@ -263,7 +258,6 @@ describe('End-to-End In-Memory Scenarios', () => {
         });
         expect(run1Result).toEqual(stopResult);
 
-        // Buffered and in-flight jobs reset to 'open' in database.
         expect(db.byStatus('leased').length).toBe(0);
         expect(db.byStatus('open').length).toBe(6);
         expect(db.rows.slice(0, 3).map((r) => r.errorCode)).toEqual(['STOPPED', 'STOPPED', 'STOPPED']);
@@ -274,7 +268,6 @@ describe('End-to-End In-Memory Scenarios', () => {
         expect(limiter.isIdle()).toBe(true);
         expect(db.byStatus('done').length).toBe(0);
 
-        // Explicit start() resumes processing.
         const run2Result = await clock.settle(limiter.start());
         expect(run2Result).toEqual({
             ok: true,
@@ -285,7 +278,7 @@ describe('End-to-End In-Memory Scenarios', () => {
         expect(db.byStatus('leased').length).toBe(0);
     });
 
-    it('Scenario 3: Outage exceeding maxWaitMs flushes leased jobs back to open, persists lock across start(), and recovers via start({ force: true })', async () => {
+    it('releases jobs on maxWaitMs outage, persists lock across start(), and recovers on force', async () => {
         const clock = createFakeClock();
         const db = createMockDatabase(4, 100);
         let providerDown = true;
@@ -334,7 +327,6 @@ describe('End-to-End In-Memory Scenarios', () => {
         });
         expect(db.byStatus('leased').length).toBe(0);
 
-        // Force start bypasses persisted lock.
         providerDown = false;
         const res3 = await clock.settle(limiter.start({ force: true }));
         expect(res3).toEqual({
@@ -345,7 +337,7 @@ describe('End-to-End In-Memory Scenarios', () => {
         expect(db.byStatus('leased').length).toBe(0);
     });
 
-    it('Scenario 4: Multi-model limiters sharing concurrency, RPM, and TPM buckets with dynamic token settlement', async () => {
+    it('coordinates multi-model limiters sharing concurrency, RPM, and TPM buckets', async () => {
         const clock = createFakeClock();
         const fastDb = createMockDatabase(5, 300);
         const proDb = createMockDatabase(5, 400);
@@ -391,7 +383,7 @@ describe('End-to-End In-Memory Scenarios', () => {
 
         expect(maxInFlightObserved).toBe(3);
 
-        // RPM(6) permits 6 completions in initial minute; remaining 4 complete after window refills.
+        // RPM(6): 6 finish in first minute, remaining 4 after window refills.
         const firstMinuteJobs = completionTimestamps.filter((t) => t < 60_000);
         const secondMinuteJobs = completionTimestamps.filter((t) => t >= 60_000);
         expect(firstMinuteJobs.length).toBe(6);
@@ -401,7 +393,7 @@ describe('End-to-End In-Memory Scenarios', () => {
         expect(proDb.byStatus('done').length).toBe(5);
     });
 
-    it('Scenario 5: Event-driven external queue using wake() both when idle and while actively running', async () => {
+    it('wakes external queue when idle and while running', async () => {
         const clock = createFakeClock();
         const db = createMockDatabase(0, 100);
 
@@ -427,12 +419,10 @@ describe('End-to-End In-Memory Scenarios', () => {
         });
         expect(limiter.isIdle()).toBe(true);
 
-        // Wake idle limiter upon new job insertion.
         db.insertJobs(2);
         limiter.wake();
         expect(limiter.isIdle()).toBe(false);
 
-        // Wake active limiter upon additional job insertion.
         await clock.advance(100);
         expect(db.byStatus('leased').map((r) => r.id)).toEqual([1, 2]);
         db.insertJobs(2);

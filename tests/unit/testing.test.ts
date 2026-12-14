@@ -5,7 +5,7 @@ import { describe, expect, it } from 'bun:test';
 import { createFakeClock } from '../../src/testing.js';
 
 describe('createFakeClock', () => {
-    it('fires timers in time order on advance and skips cleared ones', async () => {
+    it('fires timers in order on advance and skips cleared ones', async () => {
         const clock = createFakeClock(100);
         const fired: [string, number][] = [];
         clock.setTimeout(() => fired.push(['b', clock.now()]), 20);
@@ -21,7 +21,7 @@ describe('createFakeClock', () => {
         expect(clock.now()).toBe(130);
     });
 
-    it('treats a negative delay as 0', async () => {
+    it('clamps negative delay to 0', async () => {
         const clock = createFakeClock();
         let at = -1;
         clock.setTimeout(() => {
@@ -31,7 +31,7 @@ describe('createFakeClock', () => {
         expect(at).toBe(0);
     });
 
-    it('settle jumps from timer to timer until the promise settles', async () => {
+    it('settle advances through timers until promise settles', async () => {
         const clock = createFakeClock();
         const value = clock.settle(
             new Promise<string>((resolve) => clock.setTimeout(() => resolve(`at ${clock.now()}`), 3_600_000)),
@@ -39,7 +39,7 @@ describe('createFakeClock', () => {
         expect(await value).toBe('at 3600000');
     });
 
-    it('settle gives work outside the fake timers one more flush before giving up', async () => {
+    it('settle flushes pending macrotasks before giving up', async () => {
         const clock = createFakeClock();
         // Resolves after 4 macrotasks between settle's initial and final flushes.
         const value = new Promise<string>((resolve) => {
@@ -57,12 +57,12 @@ describe('createFakeClock', () => {
         expect(await clock.settle(value)).toBe('outside');
     });
 
-    it('settle throws instead of hanging when no timer is left', async () => {
+    it('settle throws when no timers remain', async () => {
         const clock = createFakeClock();
         await expect(clock.settle(new Promise(() => {}))).rejects.toThrow('promise never settles: no timers left');
     });
 
-    it('settle throws instead of returning undefined when timers keep re-arming forever', async () => {
+    it('settle throws when timers re-arm indefinitely', async () => {
         const clock = createFakeClock();
         function rearm() {
             clock.setTimeout(rearm, 1);
@@ -71,7 +71,7 @@ describe('createFakeClock', () => {
         await expect(clock.settle(new Promise(() => {}))).rejects.toThrow('still pending after 100000 timers');
     });
 
-    it('settle rejects with the reason of a promise that rejects, without an unhandled rejection', async () => {
+    it('settle propagates rejection without unhandled rejection', async () => {
         const unhandled: unknown[] = [];
         function onUnhandled(reason: unknown) {
             unhandled.push(reason);

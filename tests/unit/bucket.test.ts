@@ -27,7 +27,7 @@ describe('createSlidingWindow', () => {
         expect(rpm.getWaitMs({ requests: 1 }, 60_000)).toBe(0);
     });
 
-    it('waits until enough amount has left the window', () => {
+    it('waits until enough capacity expires', () => {
         const tpm = createSlidingWindow({ tokens: 100, perMs: 60_000 });
         book(tpm, { tokens: 30 }, 0);
         book(tpm, { tokens: 30 }, 10_000);
@@ -35,7 +35,7 @@ describe('createSlidingWindow', () => {
         expect(tpm.getWaitMs({ tokens: 50 }, 30_000)).toBe(40_000);
     });
 
-    it('ignores costs without its unit (zero-cost jobs are never blocked)', () => {
+    it('ignores costs without its unit and zero amounts', () => {
         const tpm = createSlidingWindow({ tokens: 10, perMs: 60_000 });
         tpm.reserve({ tokens: 10 }, 0);
         expect(tpm.getWaitMs({ requests: 1 }, 0)).toBe(0);
@@ -58,11 +58,11 @@ describe('createSlidingWindow', () => {
         expect(usd.getWaitMs({ usd: 0.1 }, 6_100)).toBe(900);
     });
 
-    it('returns Infinity when the cost can never fit', () => {
+    it('returns Infinity when cost can never fit', () => {
         expect(createTPM(100).getWaitMs({ tokens: 101 }, 0)).toBe(Number.POSITIVE_INFINITY);
     });
 
-    it('moves the token usage to the settle time, for less, more and exactly the booked amount', () => {
+    it('records settled token usage at settle time (less, equal, or more than reserved)', () => {
         for (const used of [20, 100, 150]) {
             const tpm = createSlidingWindow({ tokens: 200, perMs: 60_000 });
             const reservation = tpm.reserve({ tokens: 100 }, 0);
@@ -74,7 +74,7 @@ describe('createSlidingWindow', () => {
         }
     });
 
-    it('keeps the entries sorted when a middle entry moves to the settle time', () => {
+    it('keeps entries sorted when a middle reservation settles later', () => {
         const tpm = createSlidingWindow({ tokens: 100, perMs: 60_000 });
         book(tpm, { tokens: 10 }, 0);
         const middle = tpm.reserve({ tokens: 10 }, 10_000);
@@ -87,14 +87,14 @@ describe('createSlidingWindow', () => {
         expect(tpm.getWaitMs({ tokens: 100 }, 90_000)).toBe(0);
     });
 
-    it('gives the tokens back at once for a settle with 0', () => {
+    it('releases tokens immediately when settled with 0', () => {
         const tpm = createSlidingWindow({ tokens: 100, perMs: 60_000 });
         const reservation = tpm.reserve({ tokens: 100 }, 0);
         tpm.settle(reservation, {}, 1_000);
         expect(tpm.getWaitMs({ tokens: 100 }, 1_000)).toBe(0);
     });
 
-    it('moves requests to the settle time like tokens, each with its own unit', () => {
+    it('tracks request settle time independently of other units', () => {
         const rpm = createSlidingWindow({ requests: 2, perMs: 60_000 });
         const first = rpm.reserve({ requests: 1, tokens: 500 }, 0);
         const second = rpm.reserve({ requests: 1, tokens: 500 }, 0);
@@ -106,18 +106,17 @@ describe('createSlidingWindow', () => {
         expect(rpm.getWaitMs({ requests: 2 }, 110_000)).toBe(0);
     });
 
-    it('books the whole usage of an attempt that ran longer than the window at the settle time', () => {
+    it('books full usage at settle time when attempt outlasts the window', () => {
         for (const used of [10, 40, 90]) {
             const tpm = createSlidingWindow({ tokens: 100, perMs: 60_000 });
             const reservation = tpm.reserve({ tokens: 40 }, 0);
-            // Attempt duration exceeds window duration.
             tpm.settle(reservation, { tokens: used }, 70_000);
             expect(tpm.getWaitMs({ tokens: 100 - used }, 70_000)).toBe(0);
             expect(tpm.getWaitMs({ tokens: 101 - used }, 70_000)).toBe(60_000);
         }
     });
 
-    it('books the late usage even when nothing moved the window while the attempt ran', () => {
+    it('books late usage even without intermediate window activity', () => {
         const tpm = createSlidingWindow({ tokens: 100, perMs: 60_000 });
         const reservation = tpm.reserve({ tokens: 10 }, 0);
         tpm.settle(reservation, { tokens: 90 }, 70_000);
@@ -125,24 +124,23 @@ describe('createSlidingWindow', () => {
         expect(tpm.getWaitMs({ tokens: 10 }, 70_000)).toBe(0);
     });
 
-    it('books at the newest time when the settle time is out of order', () => {
+    it('clamps out-of-order settle time to newest booking', () => {
         const tpm = createSlidingWindow({ tokens: 100, perMs: 60_000 });
         const late = tpm.reserve({ tokens: 10 }, 0);
         book(tpm, { tokens: 50 }, 80_000);
-        // Monotonic clamp preserves order when settle timestamp precedes newest booking.
         tpm.settle(late, { tokens: 30 }, 70_000);
         expect(tpm.getWaitMs({ tokens: 21 }, 80_000)).toBe(60_000);
         expect(tpm.getWaitMs({ tokens: 20 }, 80_000)).toBe(0);
         expect(tpm.getWaitMs({ tokens: 100 }, 140_000)).toBe(0);
     });
 
-    it('books a reservation only once when it is settled twice', () => {
+    it('ignores duplicate settle calls for the same reservation', () => {
         const tpm = createSlidingWindow({ tokens: 100, perMs: 60_000 });
         const reservation = tpm.reserve({ tokens: 40 }, 0);
         const other = tpm.reserve({ tokens: 40 }, 0);
         tpm.settle(reservation, { tokens: 40 }, 0);
         tpm.settle(reservation, { tokens: 40 }, 0);
-        // 40 settled + 40 in flight: a second booking or a second release would change either answer.
+        // 40 settled + 40 in flight: duplicate book or release would shift either check.
         expect(tpm.getWaitMs({ tokens: 20 }, 0)).toBe(0);
         expect(tpm.getWaitMs({ tokens: 21 }, 0)).toBe(WAIT_FOR_CHANGE);
         tpm.settle(other, { tokens: 40 }, 0);
@@ -162,12 +160,12 @@ describe('createSlidingWindow', () => {
         expect(rpm.getWaitMs({ requests: 1 }, 60_000)).toBe(0);
     });
 
-    it('counts a used number as used at the first call', () => {
+    it('anchors numeric used option to first call timestamp', () => {
         const tpd = createTPD(1_000, { used: 1_000 });
         expect(tpd.getWaitMs({ tokens: 1 }, 5_000)).toBe(86_400_000);
     });
 
-    it('builds the shortcuts with the right unit and window', () => {
+    it('creates RPD and TPM shortcuts with matching unit and window', () => {
         const rpd = createRPD(1);
         book(rpd, { requests: 1 }, 0);
         expect(rpd.getWaitMs({ requests: 1 }, 0)).toBe(86_400_000);
@@ -185,13 +183,13 @@ describe('createSlidingWindow', () => {
         [{ perMs: 60_000, requests: 1, used: [{ at: 'x' }] }],
         [{ per: 60, requests: 1 }],
         [null],
-    ])('carries invalid options as configError instead of throwing: %p', (options) => {
+    ])('returns configError instead of throwing for invalid options: %p', (options) => {
         const bucket = createSlidingWindow(options as never);
         expect(bucket.configError?.code).toBe('INVALID_CONFIG');
     });
 });
 
-describe('createSlidingWindow notifies subscribers on settle (Gemini4 20.1)', () => {
+describe('createSlidingWindow subscriber notifications', () => {
     it('calls every subscriber once per settle and stops after unsubscribe', () => {
         const tpm = createSlidingWindow({ tokens: 100, perMs: 60_000 });
         const calls: string[] = [];
@@ -205,7 +203,7 @@ describe('createSlidingWindow notifies subscribers on settle (Gemini4 20.1)', ()
         expect(calls).toEqual(['a']);
     });
 
-    it('keeps notifying the others when one subscriber throws', () => {
+    it('notifies remaining subscribers when one throws', () => {
         const tpm = createSlidingWindow({ tokens: 100, perMs: 60_000 });
         const calls: string[] = [];
         tpm.subscribe?.(() => {
@@ -217,8 +215,8 @@ describe('createSlidingWindow notifies subscribers on settle (Gemini4 20.1)', ()
     });
 });
 
-describe('createSlidingWindow counts unsettled bookings as freeable (Gemini4 20.2)', () => {
-    it('waits for a change while in-flight bookings cover the shortfall', () => {
+describe('createSlidingWindow in-flight reservations', () => {
+    it('returns WAIT_FOR_CHANGE while in-flight reservations cover shortfall', () => {
         const tpd = createTPD(1_000);
         const reservation = tpd.reserve({ tokens: 900 }, 0);
         expect(tpd.getWaitMs({ tokens: 500 }, 1_000)).toBe(WAIT_FOR_CHANGE);
@@ -226,13 +224,13 @@ describe('createSlidingWindow counts unsettled bookings as freeable (Gemini4 20.
         expect(tpd.getWaitMs({ tokens: 500 }, 1_000)).toBe(0);
     });
 
-    it('gives a timed wait once the in-flight booking settles at its full amount', () => {
+    it('returns timed wait once in-flight reservation settles in full', () => {
         const tpd = createTPD(1_000);
         tpd.settle(tpd.reserve({ tokens: 900 }, 0), { tokens: 900 }, 1_000);
         expect(tpd.getWaitMs({ tokens: 500 }, 1_000)).toBe(86_400_000);
     });
 
-    it('waits only for settled bookings to cover the rest of the shortfall', () => {
+    it('waits only for settled entries needed beyond in-flight capacity', () => {
         const tpm = createTPM(100);
         book(tpm, { tokens: 30 }, 0);
         book(tpm, { tokens: 30 }, 10_000);
@@ -241,10 +239,10 @@ describe('createSlidingWindow counts unsettled bookings as freeable (Gemini4 20.
         expect(tpm.getWaitMs({ tokens: 70 }, 30_000)).toBe(30_000);
     });
 
-    it('keeps counting an in-flight booking that is older than the window, until it settles', () => {
+    it('retains in-flight reservation past window duration until settled', () => {
         const tpm = createTPM(100);
         const reservation = tpm.reserve({ tokens: 60 }, 0);
-        // No settled booking can expire here, so the answer must not change by time alone.
+        // Unsettled reservation never expires by time alone.
         for (const now of [59_999, 60_000, 600_000]) {
             expect(tpm.getWaitMs({ tokens: 40 }, now)).toBe(0);
             expect(tpm.getWaitMs({ tokens: 41 }, now)).toBe(WAIT_FOR_CHANGE);
@@ -253,7 +251,7 @@ describe('createSlidingWindow counts unsettled bookings as freeable (Gemini4 20.
         expect(tpm.getWaitMs({ tokens: 41 }, 600_000)).toBe(60_000);
     });
 
-    it('still expires settled bookings while an older booking is in flight', () => {
+    it('expires settled entries while an older reservation remains in flight', () => {
         const tpm = createTPM(100);
         tpm.reserve({ tokens: 30 }, 0);
         book(tpm, { tokens: 70 }, 10_000);
@@ -262,20 +260,20 @@ describe('createSlidingWindow counts unsettled bookings as freeable (Gemini4 20.
     });
 });
 
-describe('notification order of shared buckets', () => {
+describe('shared bucket notification order', () => {
     const factories: [string, () => Bucket][] = [
         ['createSlidingWindow', () => createSlidingWindow({ tokens: 100, perMs: 60_000 })],
         ['createConcurrencyBucket', () => createConcurrencyBucket(10)],
     ];
 
-    /** Settles one reservation and returns order of notified subscribers. */
+    /** Settles reservation and returns notified subscriber order. */
     function settleAndRecord(bucket: Bucket, calls: string[], reservation: unknown): string[] {
         calls.length = 0;
         bucket.settle(reservation, {}, 0);
         return [...calls];
     }
 
-    it.each(factories)('%s: a different subscriber goes first after each reservation', (_name, create) => {
+    it.each(factories)('%s: rotates first subscriber after each reservation', (_name, create) => {
         const bucket = create();
         const calls: string[] = [];
         for (const name of ['a', 'b', 'c']) {
@@ -290,14 +288,14 @@ describe('notification order of shared buckets', () => {
         ]);
     });
 
-    it.each(factories)('%s: the first subscriber keeps its turn until a reservation is made', (_name, create) => {
+    it.each(factories)('%s: keeps subscriber turn until a new reservation occurs', (_name, create) => {
         const bucket = create();
         const calls: string[] = [];
         for (const name of ['a', 'b']) {
             bucket.subscribe?.(() => calls.push(name));
         }
         const reservations = [1, 2, 3].map(() => bucket.reserve({ tokens: 10 }, 0));
-        // Settles that free too little for any subscriber must not hand the turn to the next one.
+        // Settles without a new reservation must not rotate turns.
         const orders = reservations.map((reservation) => settleAndRecord(bucket, calls, reservation));
         expect(orders).toEqual([
             ['b', 'a'],
@@ -307,7 +305,7 @@ describe('notification order of shared buckets', () => {
         expect(settleAndRecord(bucket, calls, bucket.reserve({ tokens: 10 }, 0))).toEqual(['a', 'b']);
     });
 
-    it.each(factories)('%s: unsubscribing while notified does not skip the other subscribers', (_name, create) => {
+    it.each(factories)('%s: unsubscribing mid-notification does not skip remaining subscribers', (_name, create) => {
         const bucket = create();
         const calls: string[] = [];
         const unsubscribeA = bucket.subscribe?.(() => {
@@ -322,7 +320,7 @@ describe('notification order of shared buckets', () => {
 });
 
 describe('createBucket', () => {
-    it('defaults every missing hook to "fits" / "nothing to do"', () => {
+    it('uses no-op defaults for omitted hooks', () => {
         const bucket = createBucket();
         expect(bucket.getWaitMs({ requests: 1 }, 0)).toBe(0);
         expect(bucket.reserve({ requests: 1 }, 0)).toBeUndefined();
@@ -335,10 +333,10 @@ describe('createBucket', () => {
         ['a function', () => 0, 'bucket hooks must be an object'],
         ['non-function getWaitMs', { getWaitMs: 1_000 }, 'getWaitMs must be a function'],
         ['non-function subscribe', { getWaitMs: () => 0, subscribe: true }, 'subscribe must be a function'],
-    ])('carries a configError instead of throwing for %s', (_name, hooks, cause) => {
+    ])('returns configError instead of throwing for %s', (_name, hooks, cause) => {
         const bucket = createBucket(hooks as never);
         expect(bucket.configError).toMatchObject({ code: 'INVALID_CONFIG', cause });
-        // Still a complete bucket, like the other factories return for invalid options.
+        // Remains a callable bucket despite configError.
         expect(bucket.getWaitMs({ requests: 1 }, 0)).toBe(0);
         expect(() => bucket.settle(bucket.reserve({ requests: 1 }, 0), {}, 0)).not.toThrow();
     });
@@ -346,7 +344,7 @@ describe('createBucket', () => {
     it.each([
         ['createBucket', createBucket as (options: never) => Bucket],
         ['createSlidingWindow', createSlidingWindow as (options: never) => Bucket],
-    ])('%s carries a configError instead of throwing when reading its argument throws', (_name, create) => {
+    ])('%s returns configError instead of throwing when options throw on read', (_name, create) => {
         const withGetter = {
             get getWaitMs(): never {
                 throw new Error('getter broke');
@@ -366,7 +364,7 @@ describe('createBucket', () => {
         }
     });
 
-    it('lets a limiter resolve start() with INVALID_CONFIG for a bucket built from null', async () => {
+    it('propagates INVALID_CONFIG through limiter.start() for invalid bucket', async () => {
         const limiter = createLimiter<number, number>({
             buckets: [createBucket(null as never)],
             fetchJob: () => null,
@@ -378,7 +376,7 @@ describe('createBucket', () => {
         });
     });
 
-    it('passes the reservation from reserve to settle', () => {
+    it('passes reservation token from reserve to settle', () => {
         const settled: unknown[] = [];
         const bucket = createBucket({
             reserve: (cost) => ({ booked: cost.requests }),
@@ -390,7 +388,7 @@ describe('createBucket', () => {
 });
 
 describe('createConcurrencyBucket', () => {
-    it('allows up to limit attempts in flight, then waits for a change', () => {
+    it('allows up to limit in flight, then returns WAIT_FOR_CHANGE', () => {
         const bucket = createConcurrencyBucket(2);
         const first = bucket.reserve({ requests: 1 }, 0);
         bucket.reserve({ requests: 1 }, 0);
@@ -408,7 +406,7 @@ describe('createConcurrencyBucket', () => {
         expect(bucket.getWaitMs({}, 0)).toBe(WAIT_FOR_CHANGE);
     });
 
-    it('notifies subscribers on settle, starting with a different one each time', () => {
+    it('notifies subscribers on settle with rotating start order', () => {
         const bucket = createConcurrencyBucket(1);
         const calls: string[] = [];
         bucket.subscribe?.(() => calls.push('a'));
@@ -422,13 +420,13 @@ describe('createConcurrencyBucket', () => {
         expect(calls).toEqual(['a']);
     });
 
-    it('carries a configError for an invalid limit', () => {
+    it('returns configError for invalid limit', () => {
         for (const limit of [0, 1.5, -1, Number.NaN]) {
             expect(createConcurrencyBucket(limit).configError?.code).toBe('INVALID_CONFIG');
         }
     });
 
-    it('is built on createBucket, which passes subscribe through', () => {
+    it('forwards subscribe hook through createBucket', () => {
         const listeners: (() => void)[] = [];
         const bucket = createBucket({
             subscribe: (onChange) => {
@@ -443,7 +441,7 @@ describe('createConcurrencyBucket', () => {
 });
 
 describe('checkBuckets', () => {
-    it('reports a wait for a change together with the longest timed wait, so neither masks the other', () => {
+    it('reports WAIT_FOR_CHANGE alongside longest timed wait without masking either', () => {
         const full = createConcurrencyBucket(1);
         full.reserve({}, 0);
         expect(checkBuckets([createBucketWaitingFor(500), full], { requests: 1 }, 0)).toEqual({
@@ -456,8 +454,8 @@ describe('checkBuckets', () => {
         });
     });
 
-    describe('re-check delay while a sliding window waits for a change', () => {
-        /** Window of 100 tokens per second: 60 in flight since 0, 20 settled at 100 and 20 at 300. */
+    describe('recheckMs while sliding window waits for change', () => {
+        /** 100 tokens/s window: 60 in flight at t=0, 20 settled at t=100 and t=300. */
         function createBusyWindow(): Bucket {
             const window = createSlidingWindow({ tokens: 100, perMs: 1_000 });
             window.reserve({ tokens: 60 }, 0);
@@ -469,7 +467,7 @@ describe('checkBuckets', () => {
         it.each([
             ['first settled booking makes room', 20, 400, 700],
             ['both settled bookings must leave', 40, 400, 900],
-            ['no settled booking makes room alongside the in-flight one', 41, 400, Number.POSITIVE_INFINITY],
+            ['settled entries cannot cover cost alongside in-flight reservation', 41, 400, Number.POSITIVE_INFINITY],
         ])('%s', (_name, tokens, now, recheckMs) => {
             const window = createBusyWindow();
             expect(checkBuckets([window], { tokens }, now)).toEqual({
@@ -477,13 +475,13 @@ describe('checkBuckets', () => {
                 data: { waitMs: 0, waitForChange: true, recheckMs },
             });
             if (Number.isFinite(recheckMs)) {
-                // The hint is exact: one ms earlier the answer is unchanged, at the hint the cost fits.
+                // Exact boundary: 1 ms earlier still waits; at recheckMs cost fits.
                 expect(window.getWaitMs({ tokens }, now + recheckMs - 1)).toBe(WAIT_FOR_CHANGE);
                 expect(window.getWaitMs({ tokens }, now + recheckMs)).toBe(0);
             }
         });
 
-        it('combines the hint with other buckets: longest timed wait, none when another bucket needs a notification', () => {
+        it('combines recheckMs across buckets (max timed wait, Infinity if another waits for change)', () => {
             const full = createConcurrencyBucket(1);
             full.reserve({}, 0);
             function check(buckets: Bucket[]) {
@@ -504,7 +502,7 @@ describe('checkBuckets', () => {
         });
     });
 
-    it('still reports COST_EXCEEDS_LIMIT after a WAIT_FOR_CHANGE', () => {
+    it('reports COST_EXCEEDS_LIMIT even after WAIT_FOR_CHANGE', () => {
         const full = createConcurrencyBucket(1);
         full.reserve({}, 0);
         const result = checkBuckets([full, createTPM(10)], { tokens: 11 }, 0);
@@ -516,7 +514,7 @@ describe('checkBuckets', () => {
         expect(result.ok ? undefined : result.error.code).toBe('BUCKET_FAILED');
     });
 
-    it('returns the longest wait across all buckets', () => {
+    it('returns longest wait across all buckets', () => {
         expect(
             checkBuckets(
                 [createBucketWaitingFor(5), createBucketWaitingFor(20), createBucketWaitingFor(0)],
@@ -536,7 +534,7 @@ describe('checkBuckets', () => {
         });
     });
 
-    it('reports COST_EXCEEDS_LIMIT when a bucket can never fit the cost', () => {
+    it('reports COST_EXCEEDS_LIMIT when cost exceeds bucket limit', () => {
         const result = checkBuckets([createBucketWaitingFor(5), createTPM(10)], { tokens: 11 }, 0);
         expect(result.ok ? undefined : result.error.code).toBe('COST_EXCEEDS_LIMIT');
     });
@@ -552,7 +550,7 @@ describe('checkBuckets', () => {
         ],
         ['returns NaN', createBucketWaitingFor(Number.NaN)],
         ['returns a non-number', createBucketWaitingFor('soon')],
-        ['returns a negative number other than WAIT_FOR_CHANGE (-2)', createBucketWaitingFor(-2)],
+        ['returns negative number other than WAIT_FOR_CHANGE (-2)', createBucketWaitingFor(-2)],
         ['returns -0.5', createBucketWaitingFor(-0.5)],
         ['returns -Infinity', createBucketWaitingFor(Number.NEGATIVE_INFINITY)],
     ])('reports BUCKET_FAILED when a bucket %s', (_, bucket) => {
@@ -562,7 +560,7 @@ describe('checkBuckets', () => {
 });
 
 describe('tryReserveBuckets', () => {
-    it('reserves across all buckets when every bucket returns 0 wait', () => {
+    it('reserves across all buckets when all report 0 wait', () => {
         const concurrency = createConcurrencyBucket(1);
         const rpm = createRPM(1);
         const result = tryReserveBuckets([concurrency, rpm], { requests: 1 }, 0);
@@ -578,7 +576,7 @@ describe('tryReserveBuckets', () => {
         expect(rpm.getWaitMs({ requests: 1 }, 0)).toBe(WAIT_FOR_CHANGE);
     });
 
-    it('does not reserve in any bucket when a bucket reports a wait > 0 or WAIT_FOR_CHANGE', () => {
+    it('skips reservation when any bucket reports wait > 0 or WAIT_FOR_CHANGE', () => {
         const concurrency = createConcurrencyBucket(1);
         const rpm = createRPM(1);
         book(rpm, { requests: 1 }, 0);
@@ -596,7 +594,7 @@ describe('tryReserveBuckets', () => {
         });
     });
 
-    it('rolls back already-reserved buckets via settle(reservation, {}, now) when a subsequent bucket throws in reserve', () => {
+    it('rolls back prior reservations when a later bucket throws in reserve', () => {
         const concurrency = createConcurrencyBucket(1);
         const tpm = createTPM(100);
         const throwingReserve = createBucket({
@@ -623,28 +621,27 @@ describe('tryReserveBuckets', () => {
     });
 });
 
-/** Immediately reserves and settles cost at given timestamp. */
+/** Reserves and settles cost immediately at timestamp. */
 function book(bucket: Bucket, cost: Cost, at: number): void {
     bucket.settle(bucket.reserve(cost, at), cost, at);
 }
 
-/** Creates a bucket returning a fixed wait value. */
+/** Creates bucket returning fixed wait value. */
 function createBucketWaitingFor(answer: unknown): Bucket {
     return createBucket({ getWaitMs: () => answer as number });
 }
 
-describe('createSlidingWindow keeps its bookings in time order (5.5) and cuts expired ones in batches (6.7)', () => {
-    it('counts a used entry in the future as used at the first call', () => {
+describe('createSlidingWindow timestamp ordering and pruning', () => {
+    it('clamps future used timestamp to first call time', () => {
         const bucket = createSlidingWindow({ requests: 2, perMs: 60_000, used: [{ at: 1_000_000 }] });
-        // Future timestamp clamped to current time (t=0), expiring at t=60s.
         expect(bucket.getWaitMs({ requests: 2 }, 0)).toBe(60_000);
         expect(bucket.getWaitMs({ requests: 2 }, 60_000)).toBe(0);
     });
 
-    it('never books in the past when the clock jumps back, so a wait is never too short', () => {
+    it('clamps regressed clock timestamps to newest booking', () => {
         const bucket = createSlidingWindow({ requests: 2, perMs: 60_000 });
         book(bucket, { requests: 1 }, 20_000);
-        // Clock regressed: monotonic booking clamps t=5s to t=20s.
+        // Regressed clock: t=5s clamped to t=20s.
         book(bucket, { requests: 1 }, 5_000);
         expect(bucket.getWaitMs({ requests: 2 }, 30_000)).toBe(50_000);
         expect(bucket.getWaitMs({ requests: 2 }, 80_000)).toBe(0);
@@ -655,10 +652,10 @@ describe('createSlidingWindow keeps its bookings in time order (5.5) and cuts ex
         for (let at = 0; at < 3_000; at++) {
             book(bucket, { requests: 1 }, at);
         }
-        // Bookings across t=2000..2999 remain in 1 s window.
+        // t=2000..2999 remain in 1s window.
         expect(bucket.getWaitMs({ requests: 1_000 }, 2_999)).toBe(0);
         expect(bucket.getWaitMs({ requests: 1_001 }, 2_999)).toBe(1);
-        // Final booking at t=2999 expires at t=3999.
+        // Last booking (t=2999) expires at t=3999.
         expect(bucket.getWaitMs({ requests: 2_000 }, 3_998)).toBe(1);
         expect(bucket.getWaitMs({ requests: 2_000 }, 3_999)).toBe(0);
     });

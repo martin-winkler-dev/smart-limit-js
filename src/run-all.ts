@@ -32,7 +32,7 @@ type Entry<J> = { index: number; job: J };
  * **Processes fixed batch of jobs with rate limiting.**
  *
  * - preserves input order in resolved outcomes array
- * - defined item that is not a `{ job }` object gives `INVALID_CONFIG` before any job runs (sparse array holes run as job `undefined`)
+ * - defined non-`{ job }` item returns `INVALID_CONFIG` before any job runs (sparse array holes run as `undefined`)
  * - marks unfinished items as released if stopped or failed
  * - invokes optional `onJobDone` hook once per item, including released items that never started
  * - never rejects
@@ -53,7 +53,7 @@ export async function runAll<J, D>(
 // --- 3. Private Functions
 // -------------------------------------------------------------------
 
-/** Internal batch execution helper wrapped with try-catch. */
+/** Core batch execution; caller catches option/item getter throws. */
 async function runAllUnguarded<J, D>(
     items: readonly FetchedJob<J>[],
     options: RunAllOptions<J, D>,
@@ -67,7 +67,7 @@ async function runAllUnguarded<J, D>(
     if (signal !== undefined && !(signal instanceof AbortSignal)) {
         return { ok: false, error: createLimiterError('INVALID_CONFIG', 'signal must be an AbortSignal') };
     }
-    // Sparse array holes stay allowed (run as job undefined); any defined item without job is rejected.
+    // Allow sparse holes (run as undefined); reject defined items without a job property.
     const invalidIndex = items.findIndex((item, index) => index in items && !(isObject(item) && 'job' in item));
     if (invalidIndex !== -1) {
         return {
@@ -113,7 +113,7 @@ async function runAllUnguarded<J, D>(
         unwrapJob: (entry) => entry.job,
     });
     const started = limiter.start();
-    /** Aborts active limiter run with abort flag. */
+    /** Stops active limiter run and aborts running attempts. */
     function abort(): void {
         void limiter.stop({ abort: true });
     }
@@ -131,7 +131,7 @@ async function runAllUnguarded<J, D>(
         (result) => result ?? { ok: false, status: 'released', error: createLimiterError(releaseCode) },
     );
     if (typeof onJobDone === 'function') {
-        // Items the limiter never fetched reach onJobDone like the released ones it flushed.
+        // Notify onJobDone for unfetched items, matching released items flushed by limiter.
         const logger = createLogger(limiterOptions.log);
         for (const [index, result] of results.entries()) {
             if (result !== undefined) {
@@ -143,6 +143,7 @@ async function runAllUnguarded<J, D>(
                 attempt: 0,
                 cost: { requests: 1, ...(cost === undefined ? {} : validateCost(cost)) },
                 durationMs: 0,
+                willRetry: false,
             };
             const called = await callSafelyAsync(() => onJobDone(job.job, outcome, info));
             if (!called.ok) {

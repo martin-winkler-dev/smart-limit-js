@@ -33,7 +33,7 @@ describe('runAll', () => {
         expect(attempts.sort()).toEqual(['bad', 'fast', 'slow']);
     });
 
-    it('runs every item of a sparse array, a hole as job undefined, and returns a result for each', async () => {
+    it('runs sparse arrays including holes as undefined job and returns dense results', async () => {
         const clock = createFakeClock();
         const seen: (string | undefined)[] = [];
         const items: { job: string }[] = [];
@@ -57,7 +57,7 @@ describe('runAll', () => {
         expect(result.ok && 1 in result.data).toBe(true);
     });
 
-    it('gives items the run never finished status released with MAX_WAIT_EXCEEDED', async () => {
+    it('releases unfinished items with MAX_WAIT_EXCEEDED', async () => {
         const clock = createFakeClock();
         const promise = runAll<number, number>([{ job: 1 }, { job: 2 }], {
             clock,
@@ -75,7 +75,7 @@ describe('runAll', () => {
         ]);
     });
 
-    it('stops on signal: running attempts are aborted, finished items keep their outcome, the rest is released', async () => {
+    it('aborts running attempts on signal, keeps finished outcomes, and releases remaining items', async () => {
         const clock = createFakeClock();
         const controller = new AbortController();
         const aborted: number[] = [];
@@ -109,7 +109,7 @@ describe('runAll', () => {
         });
     });
 
-    it('runs nothing for a signal that is already aborted and releases every item', async () => {
+    it('releases all items without running when signal is already aborted', async () => {
         const clock = createFakeClock();
         let calls = 0;
         const result = await clock.settle(
@@ -126,7 +126,7 @@ describe('runAll', () => {
         expect(result.ok && result.data.map((item) => item.status)).toEqual(['released', 'released']);
     });
 
-    it('rejects a signal that is not an AbortSignal with INVALID_CONFIG', async () => {
+    it('rejects non-AbortSignal with INVALID_CONFIG', async () => {
         const result = await runAll([{ job: 1 }], {
             processJob: () => ({ ok: true, data: 1 }),
             signal: {} as AbortSignal,
@@ -138,7 +138,7 @@ describe('runAll', () => {
         expect('data' in result).toBe(false);
     });
 
-    it('passes INVALID_CONFIG on', async () => {
+    it('propagates INVALID_CONFIG for invalid options or non-array items', async () => {
         const missing = await runAll([{ job: 1 }], {} as never);
         expect(!missing.ok && missing.error.code).toBe('INVALID_CONFIG');
         const notArray = await runAll('jobs' as never, { processJob: () => ({ ok: true, data: 1 }) });
@@ -150,7 +150,7 @@ describe('runAll', () => {
         ['null', [{ job: 1 }, null]],
         ['defined undefined element', [{ job: 1 }, undefined]],
         ['an object without job', [{ job: 1 }, { cost: { tokens: 1 } }]],
-    ])('rejects %s as item with INVALID_CONFIG and runs no job at all', async (_name, items) => {
+    ])('rejects %s item with INVALID_CONFIG without running any job', async (_name, items) => {
         let calls = 0;
         const result = await runAll(items as never, {
             processJob: () => {
@@ -167,7 +167,7 @@ describe('runAll', () => {
         expect(calls).toBe(0);
     });
 
-    it('accepts an item whose job is undefined, null or inherited', async () => {
+    it('accepts items with undefined, null, or inherited job property', async () => {
         const seen: unknown[] = [];
         const result = await runAll<unknown, number>(
             [{ job: undefined }, { job: null }, Object.create({ job: 'inherited' })],
@@ -182,7 +182,7 @@ describe('runAll', () => {
         expect(seen).toEqual([undefined, null, 'inherited']);
     });
 
-    it('resolves with INVALID_CONFIG instead of rejecting when an item or the options throw while read', async () => {
+    it('resolves with INVALID_CONFIG when item or options throw on read', async () => {
         function processJob() {
             return { ok: true as const, data: 1 };
         }
@@ -212,7 +212,7 @@ describe('runAll', () => {
         }
     });
 
-    it('uses limiter options inherited from a prototype, like createLimiter does', async () => {
+    it('reads limiter options inherited from prototype', async () => {
         const clock = createFakeClock();
         let running = 0;
         let maxRunning = 0;
@@ -232,9 +232,8 @@ describe('runAll', () => {
         expect(maxRunning).toBe(1);
     });
 
-    it('resolves when the last item finishes, without waiting for bucket room it no longer needs', async () => {
+    it('resolves when last item finishes without waiting for bucket refill', async () => {
         const clock = createFakeClock();
-        // Usage exceeds bucket limit, but run completes without waiting for refill.
         const promise = runAll<number, number>([{ job: 1, cost: { tokens: 3 } }], {
             concurrency: 1,
             clock,
@@ -246,7 +245,7 @@ describe('runAll', () => {
         expect(clock.now()).toBe(0);
     });
 
-    it('resolves an empty list at once, also with full buckets', async () => {
+    it('resolves empty list immediately even with full buckets', async () => {
         const clock = createFakeClock();
         const promise = runAll<number, number>([], {
             clock,
@@ -257,7 +256,7 @@ describe('runAll', () => {
         expect(clock.now()).toBe(0);
     });
 
-    it('still waits for a retry of the last item after every item was handed out', async () => {
+    it('waits for retry of last item after all items are fetched', async () => {
         const clock = createFakeClock();
         let attempts = 0;
         const promise = runAll<number, number>([{ job: 1 }], {
@@ -272,7 +271,7 @@ describe('runAll', () => {
         expect(clock.now()).toBe(1_000);
     });
 
-    it('logs the caller job, not its internal wrapper, in Job failed and HOOK_FAILED', async () => {
+    it('logs caller job instead of internal wrapper in failure and HOOK_FAILED logs', async () => {
         const logs: LogEntry[] = [];
         await runAll<string, string>([{ job: 'a' }], {
             processJob: () => ({ ok: false, error: { type: 'fatal', message: 'no' } }),
@@ -290,7 +289,7 @@ describe('runAll', () => {
         ]);
     });
 
-    it('calls onJobDone for every unfinished item, also the ones the run never fetched', async () => {
+    it('calls onJobDone for all unfinished items including unfetched ones', async () => {
         const clock = createFakeClock();
         const controller = new AbortController();
         const calls: string[] = [];
@@ -328,5 +327,105 @@ describe('runAll', () => {
         expect(calls).toEqual(['a done 1 60', 'b released 0 60', 'c released 0 60', 'd released 0 60']);
         const hookFailed = logs.filter((entry) => entry.code === 'HOOK_FAILED');
         expect(hookFailed.map((entry) => (entry.data as { job: unknown }).job)).toEqual(['d']);
+    });
+
+    it('holds slot until onJobDone settles when holdSlotUntilJobDone is true', async () => {
+        const clock = createFakeClock();
+        const starts: number[] = [];
+        const promise = runAll<string, string>([{ job: 'a' }, { job: 'b' }, { job: 'c' }], {
+            clock,
+            concurrency: 1,
+            holdSlotUntilJobDone: true,
+            processJob: async (job) => {
+                starts.push(clock.now());
+                await new Promise<void>((resolve) => clock.setTimeout(resolve, 100));
+                return { ok: true, data: job };
+            },
+            onJobDone: () => new Promise<void>((resolve) => clock.setTimeout(resolve, 50)),
+        });
+        const result = await clock.settle(promise);
+        expect(starts).toEqual([0, 150, 300]);
+        expect(result.ok && result.data.map((item) => item.status)).toEqual(['done', 'done', 'done']);
+    });
+
+    it('serializes onJobDone for invalid-cost items with holdSlotUntilJobDone', async () => {
+        const clock = createFakeClock();
+        const starts: number[] = [];
+        const jobDone: [string, number][] = [];
+        const promise = runAll<string, string>(
+            [{ job: 'a', cost: { tokens: Number.NaN } }, { job: 'b', cost: { tokens: -1 } }, { job: 'c' }],
+            {
+                clock,
+                concurrency: 1,
+                holdSlotUntilJobDone: true,
+                processJob: (job) => {
+                    starts.push(clock.now());
+                    return { ok: true, data: job };
+                },
+                onJobDone: (job) => {
+                    jobDone.push([job, clock.now()]);
+                    return new Promise<void>((resolve) => clock.setTimeout(resolve, 500));
+                },
+            },
+        );
+        const result = await clock.settle(promise);
+        expect(jobDone).toEqual([
+            ['a', 0],
+            ['b', 500],
+            ['c', 1_000],
+        ]);
+        expect(starts).toEqual([1_000]);
+        expect(clock.now()).toBe(1_500);
+        expect(result.ok && result.data.map((item) => (item.ok ? item.status : item.error.code))).toEqual([
+            'INVALID_COST',
+            'INVALID_COST',
+            'done',
+        ]);
+    });
+
+    it('passes willRetry to onAttempt', async () => {
+        const seen: [string, number, boolean][] = [];
+        const result = await runAll<string, string>([{ job: 'a' }], {
+            processJob: (job, { attempt }) =>
+                attempt === 1
+                    ? { ok: false, error: { type: 'retry_immediate', message: 'x' } }
+                    : { ok: true, data: job },
+            onAttempt: (job, _result, info) => {
+                seen.push([job, info.attempt, info.willRetry]);
+            },
+        });
+        expect(result).toEqual({ ok: true, data: [{ ok: true, status: 'done', data: 'a' }] });
+        expect(seen).toEqual([
+            ['a', 1, true],
+            ['a', 2, false],
+        ]);
+    });
+
+    it('passes willRetry false to onJobDone including unfetched items', async () => {
+        const clock = createFakeClock();
+        const controller = new AbortController();
+        const infos: [string, string, number, boolean][] = [];
+        const promise = runAll<string, string>([{ job: 'a' }, { job: 'b' }, { job: 'c' }], {
+            clock,
+            concurrency: 1,
+            signal: controller.signal,
+            processJob: (_job, { signal }) =>
+                new Promise((resolve) => {
+                    signal.addEventListener('abort', () => {
+                        resolve({ ok: false, error: { type: 'retry_immediate', message: 'aborted' } });
+                    });
+                }),
+            onJobDone: (job, outcome, info) => {
+                infos.push([job, outcome.status, info.attempt, info.willRetry]);
+            },
+        });
+        await clock.advance(10);
+        controller.abort();
+        await clock.settle(promise);
+        expect(infos).toEqual([
+            ['a', 'released', 1, false],
+            ['b', 'released', 0, false],
+            ['c', 'released', 0, false],
+        ]);
     });
 });

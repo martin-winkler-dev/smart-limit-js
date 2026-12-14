@@ -41,7 +41,7 @@ function source(count: number) {
     };
 }
 
-/** Creates fetchJob yielding array entries sequentially then null. */
+/** Yields entries sequentially, then null. */
 function fetchFrom(entries: FetchedJob<Job>[]) {
     const queue = [...entries];
     return () => queue.shift() ?? null;
@@ -90,7 +90,7 @@ describe('createLimiter', () => {
         expect(logs.at(-1)?.message).toContain('5 done');
     });
 
-    it('never runs more jobs at once than concurrency, fetching one by one only when slots and buckets allow', async () => {
+    it('enforces concurrency cap and fetches serially only when slots allow', async () => {
         let running = 0;
         let peak = 0;
         const { clock, limiter, jobs } = setup({
@@ -130,7 +130,7 @@ describe('createLimiter', () => {
         expect(started.map(([, at]) => at)).toEqual([0, 4_000, 8_000]);
     });
 
-    it('books the cost from fetchJob, settles to the actual usage, and passes actualCost in AttemptInfo', async () => {
+    it('reserves fetched cost, settles to actual usage, and reports settled cost in AttemptInfo', async () => {
         const attemptCosts: unknown[] = [];
         const doneCosts: unknown[] = [];
         const { clock, limiter, started } = setup({
@@ -167,10 +167,10 @@ describe('createLimiter', () => {
 
     it.each([
         // Booking settles at attempt completion (t=1000), releasing at t=61000.
-        ['keeps the booking of an attempt cut by timeoutMs', true, undefined, 61_000],
-        ['books the usage an attempt cut by timeoutMs reports', true, { tokens: 10 }, 1_000],
-        ['keeps the booking of a failure without usage', false, undefined, 60_000],
-        ['gives the tokens back when a failure reports usage 0', false, { tokens: 0 }, 0],
+        ['keeps booking when timed-out attempt reports no usage', true, undefined, 61_000],
+        ['settles reported usage when timed-out attempt reports usage', true, { tokens: 10 }, 1_000],
+        ['keeps booking when failed attempt reports no usage', false, undefined, 60_000],
+        ['refunds tokens when failed attempt reports usage 0', false, { tokens: 0 }, 0],
     ] as const)('%s', async (_label, waitsForTimeout, usage, secondStartsAt) => {
         const { clock, limiter, started } = setup({
             concurrency: 2,
@@ -200,7 +200,7 @@ describe('createLimiter', () => {
         ]);
     });
 
-    it('keeps the booking of an attempt cut by stop({ abort: true })', async () => {
+    it('keeps booking of attempt aborted by stop({ abort: true })', async () => {
         const tpm = createTPM(100);
         const { clock, limiter } = setup({
             jobs: 1,
@@ -222,7 +222,7 @@ describe('createLimiter', () => {
     it.each([
         ['tokens count from the end of the attempt', createTPM(100), { tokens: 100 }, 110_000],
         ['requests count from the end of the attempt', createRPM(1), {}, 110_000],
-    ] as const)('%s, also when the estimate was exact', async (_label, bucket, cost, secondStartsAt) => {
+    ] as const)('%s even when estimate is exact', async (_label, bucket, cost, secondStartsAt) => {
         const { clock, limiter, started } = setup({
             concurrency: 1,
             buckets: [bucket],
@@ -243,7 +243,7 @@ describe('createLimiter', () => {
         ]);
     });
 
-    it('counts the usage of an attempt longer than the window when it finishes', async () => {
+    it('charges usage at settlement for attempts longer than the window', async () => {
         const { clock, limiter, started } = setup({
             concurrency: 1,
             buckets: [createTPM(100)],
@@ -409,7 +409,7 @@ describe('createLimiter', () => {
         expect(cause).toMatchObject({ code: 'HTTP_400', message: 'bad input' });
     });
 
-    it('locks globally on backoff_global, probes with the single job first, and unlocks on probe success', async () => {
+    it('locks globally on backoff_global, sends one probe, and unlocks on probe success', async () => {
         let limited = false;
         const { clock, limiter, started } = setup({
             jobs: 3,
@@ -435,7 +435,7 @@ describe('createLimiter', () => {
         ]);
     });
 
-    it('keeps the lock when the probe fails in any other way and probes with the next job until one passes', async () => {
+    it('keeps lock when probe fails non-globally and probes next job until one passes', async () => {
         const plan: Record<number, JobResult<string>[]> = {
             1: [
                 { ok: false, error: { type: 'backoff_global', message: '503', retryAfterMs: 1_000 } },
@@ -484,7 +484,7 @@ describe('createLimiter', () => {
         ]);
     });
 
-    it('keeps the lock when the probe hits timeoutMs while the provider still hangs', async () => {
+    it('keeps lock when probe hits timeoutMs', async () => {
         const lockAfterAttempt: string[] = [];
         const { clock, limiter, started, done } = setup({
             jobs: 1,
@@ -515,7 +515,7 @@ describe('createLimiter', () => {
         expect(done).toEqual([[1, 'recovered']]);
     });
 
-    it('stops with max_wait_exceeded once no probe passed within maxWaitMs since the lock started; the next start() probes first', async () => {
+    it('stops with max_wait_exceeded when no probe passes within maxWaitMs, then probes on next start()', async () => {
         let isDown = true;
         const { clock, limiter, started, outcomes, done } = setup({
             jobs: 3,
@@ -583,7 +583,7 @@ describe('createLimiter', () => {
         },
     );
 
-    it('locks backoff_global for at least 1000 ms with retryDelayMs or maxRetryDelayMs 0, but uses a retryAfterMs as given', async () => {
+    it('enforces 1000 ms minimum lock for backoff_global when retryDelayMs/maxRetryDelayMs is 0, unless retryAfterMs is set', async () => {
         for (const options of [{ retryDelayMs: 0 }, { maxRetryDelayMs: 0 }]) {
             let calls = 0;
             const { clock, limiter, started } = setup({
@@ -605,7 +605,7 @@ describe('createLimiter', () => {
         }
     });
 
-    it('locks backoff_global with retryDelayMs: 0 through a timer, so other timers run between probes (real clock)', async () => {
+    it('schedules backoff_global lock via timer with retryDelayMs: 0 so other timers run (real clock)', async () => {
         let calls = 0;
         let callsWhenTimerRan = -1;
         setTimeout(() => {
@@ -630,7 +630,7 @@ describe('createLimiter', () => {
         expect(callsWhenTimerRan).toBe(1);
     });
 
-    it('does not count backoff_global against maxRetries and uses exponential backoff when no retryAfterMs is given', async () => {
+    it('exempts backoff_global from maxRetries and backs off exponentially without retryAfterMs', async () => {
         let calls = 0;
         const { clock, limiter, done, started } = setup({
             jobs: 1,
@@ -667,7 +667,7 @@ describe('createLimiter', () => {
         expect(released).toEqual([1]);
     });
 
-    it('a job whose own backoff_global wait exceeds maxWaitMs is released with that error as cause; the others without', async () => {
+    it('attaches backoff_global error as cause only to the job that exceeded maxWaitMs', async () => {
         const quota = { type: 'backoff_global', message: 'daily quota', retryAfterMs: 3_600_000 } as const;
         const { clock, limiter, outcomes } = setup({
             jobs: 3,
@@ -704,7 +704,7 @@ describe('createLimiter', () => {
         ]);
     });
 
-    it('a probe whose exponential backoff exceeds maxWaitMs is released with its last error as cause; the waiting job without', async () => {
+    it('attaches last probe error as cause only to probe when exponential backoff exceeds maxWaitMs', async () => {
         const { clock, limiter, started, outcomes } = setup({
             jobs: 2,
             concurrency: 2,
@@ -819,7 +819,7 @@ describe('createLimiter', () => {
         expect(done).toEqual([[1, 'RETRIES_EXHAUSTED']]);
     });
 
-    it('stop() starts nothing new, releases buffered jobs, lets running jobs finish, and resolves with the summary', async () => {
+    it('stop() stops fetching, releases buffered jobs, drains running jobs, and resolves with summary', async () => {
         const { clock, limiter, done, released, jobs } = setup({
             jobs: 10,
             concurrency: 4,
@@ -842,7 +842,7 @@ describe('createLimiter', () => {
         expect(stopResult).toEqual(result);
     });
 
-    it('stop() also releases jobs waiting for a retry and jobs arriving from an in-flight fetch', async () => {
+    it('stop() releases retry-waiting jobs and jobs returned by an in-flight fetch', async () => {
         let resolveNext: (entry: FetchedJob<Job> | null) => void = () => {};
         let calls = 0;
         const { clock, limiter, released } = setup({
@@ -880,7 +880,7 @@ describe('createLimiter', () => {
         });
     }
 
-    it('keeps the stop result and only logs FETCH_FAILED when fetchJob() fails after stop()', async () => {
+    it('preserves stop summary and only logs FETCH_FAILED when in-flight fetch fails after stop()', async () => {
         const { clock, limiter, logs } = setup({
             fetchJob: () => sleep(clock, 100).then(() => Promise.reject(new Error('db gone'))),
         });
@@ -944,7 +944,7 @@ describe('createLimiter', () => {
             },
         ],
         ['returns no unsubscribe function', () => undefined],
-    ])('fails the run with BUCKET_FAILED when subscribe %s, instead of never waking up', async (_label, subscribe) => {
+    ])('fails run with BUCKET_FAILED when bucket.subscribe %s', async (_label, subscribe) => {
         const unsubscribed: string[] = [];
         const working = createBucket({
             subscribe: () => () => {
@@ -1000,7 +1000,7 @@ describe('createLimiter', () => {
         [null],
         [{ processJob: () => ({ ok: true, data: 1 }) }],
         [{ fetchJob: () => null, processJob: () => ({ ok: true, data: 1 }), buckets: [createRPM(0)] }],
-    ])('returns INVALID_CONFIG from start() and stop() and logs it instead of throwing: %#', async (options) => {
+    ])('returns and logs INVALID_CONFIG from start() and stop() without throwing: %#', async (options) => {
         const logs: LogEntry[] = [];
         const limiter = createLimiter({ ...(options as object), log: (entry: LogEntry) => logs.push(entry) } as never);
         const result = await limiter.start();
@@ -1127,7 +1127,7 @@ describe('createLimiter options from the integration feedback', () => {
         }
     });
 
-    it('keeps a timed-out attempt in its slot until processJob really ends, and returns late ok: true', async () => {
+    it('keeps timed-out attempt in slot until processJob settles and accepts late ok: true', async () => {
         const { clock, limiter, started, done } = setup({
             jobs: 2,
             concurrency: 1,
@@ -1169,7 +1169,7 @@ describe('createLimiter options from the integration feedback', () => {
         expect(started.map(([, at]) => at)).toEqual([0, 1_000, 3_000, 6_000, 9_000]);
     });
 
-    it('stop({ abort: true }) aborts running attempts and releases the ones that did not succeed', async () => {
+    it('stop({ abort: true }) aborts running attempts and releases non-succeeding jobs', async () => {
         const reasons: unknown[] = [];
         const { clock, limiter, released } = setup({
             jobs: 2,
@@ -1202,7 +1202,7 @@ describe('createLimiter options from the integration feedback', () => {
         ['fails a job that returned fatal', { type: 'fatal' }, 0, 'FATAL'],
         ['fails a job that used its last retry', { type: 'retry_immediate' }, 0, 'RETRIES_EXHAUSTED'],
         ['still releases a job that would retry', { type: 'retry_immediate' }, 4, 'released'],
-    ] as const)('stop({ abort: true }) after the result came in %s', async (_label, error, maxRetries, expected) => {
+    ] as const)('stop({ abort: true }) after result settles %s', async (_label, error, maxRetries, expected) => {
         let gate: Promise<void> | undefined;
         const { clock, limiter, done, released } = setup({
             jobs: 2,
@@ -1235,7 +1235,7 @@ describe('createLimiter options from the integration feedback', () => {
 });
 
 describe('info of a released job', () => {
-    it('gives a job released after attempts the settled cost and duration of its last attempt', async () => {
+    it('reports last attempt settled cost and duration for job released after attempts', async () => {
         const infos: [number, string, AttemptInfo][] = [];
         const { clock, limiter } = setup({
             buckets: [createTPM(1_000)],
@@ -1255,10 +1255,12 @@ describe('info of a released job', () => {
         await clock.advance(1_000);
         await clock.settle(limiter.stop());
         await run;
-        expect(infos).toEqual([[1, 'released', { attempt: 1, cost: { requests: 1, tokens: 30 }, durationMs: 300 }]]);
+        expect(infos).toEqual([
+            [1, 'released', { attempt: 1, cost: { requests: 1, tokens: 30 }, durationMs: 300, willRetry: false }],
+        ]);
     });
 
-    it('gives a job released before its first attempt attempt 0 and its estimated cost', async () => {
+    it('reports attempt 0 and estimated cost for job released before first attempt', async () => {
         const infos: [number, string, AttemptInfo][] = [];
         // Job 2 buffered waiting for tokens is released by stop prior to first attempt.
         const { clock, limiter } = setup({
@@ -1277,8 +1279,8 @@ describe('info of a released job', () => {
         await clock.settle(limiter.stop());
         await run;
         expect(infos).toEqual([
-            [2, 'released', { attempt: 0, cost: { requests: 1, tokens: 50 }, durationMs: 0 }],
-            [1, 'done', { attempt: 1, cost: { requests: 1, tokens: 100 }, durationMs: 1_000 }],
+            [2, 'released', { attempt: 0, cost: { requests: 1, tokens: 50 }, durationMs: 0, willRetry: false }],
+            [1, 'done', { attempt: 1, cost: { requests: 1, tokens: 100 }, durationMs: 1_000, willRetry: false }],
         ]);
     });
 });
@@ -1288,7 +1290,7 @@ describe('hook order with an async onAttempt', () => {
         ['retry_immediate', {}],
         ['retry_backoff', { retryAfterMs: 10 }],
         ['backoff_global', { retryAfterMs: 10 }],
-    ] as const)('starts the retry after %s only when the previous onAttempt returned', async (type, extra) => {
+    ] as const)('waits for previous onAttempt to settle before retrying after %s', async (type, extra) => {
         const events: string[] = [];
         let attempts = 0;
         const { clock, limiter } = setup({
@@ -1321,7 +1323,7 @@ describe('hook order with an async onAttempt', () => {
         ]);
     });
 
-    it('releases a job that would retry only after its onAttempt returned when the run stops meanwhile', async () => {
+    it('waits for onAttempt to settle before releasing retrying job on stop()', async () => {
         const events: string[] = [];
         const { clock, limiter } = setup({
             jobs: 1,
@@ -1341,7 +1343,7 @@ describe('hook order with an async onAttempt', () => {
         expect(result).toEqual({ ok: true, data: { done: 0, failed: 0, released: 1, stoppedBy: 'stop' } });
     });
 
-    it('fetches no new job while a ready retry only waits for its onAttempt', async () => {
+    it('does not fetch while a ready retry awaits onAttempt', async () => {
         const { clock, limiter, jobs } = setup({
             jobs: 3,
             concurrency: 2,
@@ -1367,7 +1369,7 @@ describe('hook order with an async onAttempt', () => {
         await clock.settle(run);
     });
 
-    it('keeps the retry timer of another job while a ready retry waits for its onAttempt', async () => {
+    it('preserves retry timer of another job while a ready retry awaits onAttempt', async () => {
         const started: string[] = [];
         const { clock, limiter } = setup({
             jobs: 2,
@@ -1393,7 +1395,7 @@ describe('hook order with an async onAttempt', () => {
         expect(started).toEqual(['1#1@0', '2#1@0', '2#2@100', '1#2@1010']);
     });
 
-    it('fetches into the free slots beyond the one a ready retry keeps while it waits for its onAttempt', async () => {
+    it('fills remaining free slots while one ready retry awaits onAttempt', async () => {
         const { clock, limiter, jobs } = setup({
             jobs: 5,
             concurrency: 5,
@@ -1417,7 +1419,8 @@ describe('hook order with an async onAttempt', () => {
         expect(jobs.fetches).toBe(5);
         await clock.settle(run);
     });
-    it('lets a probe retry that awaits its onAttempt keep the single probe slot of a waiting lock', async () => {
+
+    it('keeps single probe slot for a probe retry awaiting onAttempt', async () => {
         const started: string[] = [];
         const { clock, limiter } = setup({
             jobs: 3,
@@ -1491,7 +1494,7 @@ describe('getStatus', () => {
         expect(limiter.getStatus()).toEqual({ ...IDLE, lastStoppedBy: 'stop' });
     });
 
-    it('keeps lockUntil while idle after a run ended locked by stop() or max_wait_exceeded', async () => {
+    it('preserves lockUntil while idle after stop() or max_wait_exceeded', async () => {
         const stopped = setup({
             jobs: 1,
             processJob: () => ({ ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 5_000 } }),
@@ -1521,7 +1524,7 @@ describe('getStatus', () => {
         expect(exceeded.limiter.getStatus()).toEqual({ ...IDLE, lastStoppedBy: 'empty' });
     });
 
-    it('reports lastStoppedBy error until the next run finishes, and error for an invalid config', async () => {
+    it('reports lastStoppedBy error until next run succeeds and for invalid config', async () => {
         let calls = 0;
         const { clock, limiter } = setup({
             fetchJob: () => {
@@ -1547,7 +1550,7 @@ describe('getStatus', () => {
 });
 
 describe('wake and isIdle', () => {
-    it('a wake during a fetch is not lost when that fetch returns null', async () => {
+    it('preserves wake() called during a fetch that returns null', async () => {
         const open: Job[] = [];
         let fetches = 0;
         const { clock, limiter, done } = setup({
@@ -1622,7 +1625,7 @@ describe('wake and isIdle', () => {
 });
 
 describe('implementation plan invariants and edge cases', () => {
-    it('epoch-guarded lock/unlock: stale stragglers at t=0 neither unlock while locked nor re-lock after unlock', async () => {
+    it('ignores stale stragglers for lock/unlock across epochs', async () => {
         const resolvers = new Map<number, (res: JobResult<string>) => void>();
         const { clock, limiter, started, done } = setup({
             jobs: 4,
@@ -1683,7 +1686,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(clock.now()).toBe(1_000);
     });
 
-    it('stop() during a probe keeps lock as waiting for next start(), and probe result during stop() still updates lock', async () => {
+    it('keeps lock waiting on stop() during probe and applies probe result to lock', async () => {
         let resolveProbe!: (res: JobResult<string>) => void;
         let runPhase = 1;
         const open: Job[] = [{ id: 1 }, { id: 2 }, { id: 3 }];
@@ -1739,7 +1742,7 @@ describe('implementation plan invariants and edge cases', () => {
         });
     });
 
-    it('per-item retry_backoff exceeding maxWaitMs fails only that item, while backoff_global stops the run', async () => {
+    it('fails only the affected job when retry_backoff exceeds maxWaitMs', async () => {
         const { clock, limiter, done, outcomes, released } = setup({
             jobs: 3,
             concurrency: 2,
@@ -1766,7 +1769,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(released).toEqual([]);
     });
 
-    it('a single bucket wait over maxWaitMs stops the run: running attempts finish unaborted, buffered and retry-waiting jobs are released, never failed', async () => {
+    it('stops run on single bucket wait over maxWaitMs: running attempts finish unaborted, buffered and retry-waiting jobs are released', async () => {
         // Job 3 hits daily bucket limit at t=500 while job 2 waits for retry at t=1000 and job 1 runs.
         const wall = createBucket({
             getWaitMs: (cost, now) => (cost.daily ? (now < 500 ? 500 - now : 86_400_000) : 0),
@@ -1803,7 +1806,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(clock.now()).toBe(5_000);
     });
 
-    it('does not count the duration of attempts toward the retry_backoff budget of a job', async () => {
+    it('excludes attempt duration from per-job retry_backoff wait budget', async () => {
         const { clock, limiter, started, done } = setup({
             jobs: 1,
             maxRetries: 10,
@@ -1822,7 +1825,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(done).toEqual([[1, 'result 1']]);
     });
 
-    it('does not count waiting for a concurrency slot toward the retry_backoff budget of a job', async () => {
+    it('excludes concurrency slot wait from per-job retry_backoff wait budget', async () => {
         const { clock, limiter, started, done } = setup({
             jobs: 2,
             concurrency: 1,
@@ -1855,7 +1858,7 @@ describe('implementation plan invariants and edge cases', () => {
         ]);
     });
 
-    it('does not count waiting for bucket capacity toward the retry_backoff budget of a job', async () => {
+    it('excludes bucket wait from per-job retry_backoff wait budget', async () => {
         const { clock, limiter, started, done } = setup({
             jobs: 1,
             maxRetries: 10,
@@ -1893,7 +1896,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(started).toHaveLength(expected === 'result 1' ? 4 : 3);
     });
 
-    it('per-item retry_backoff fails with MAX_WAIT_EXCEEDED once the sum of its backoff delays exceeds maxWaitMs', async () => {
+    it('fails job with MAX_WAIT_EXCEEDED when cumulative retry_backoff delays exceed maxWaitMs', async () => {
         const { clock, limiter, started, done } = setup({
             jobs: 1,
             maxRetries: 10,
@@ -1914,7 +1917,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(result).toEqual({ ok: true, data: { done: 0, failed: 1, released: 0, stoppedBy: 'empty' } });
     });
 
-    it('does not count time in a global lock toward the retry_backoff budget of a job', async () => {
+    it('excludes global lock wait from per-job retry_backoff wait budget', async () => {
         const calls = new Map<number, number>();
         const { clock, limiter, started, done } = setup({
             jobs: 2,
@@ -1950,7 +1953,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(result).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
     });
 
-    it('counts every requested retry_backoff delay of a job, even when it overlaps a global lock', async () => {
+    it('counts requested retry_backoff delay even when overlapping a global lock', async () => {
         const calls = new Map<number, number>();
         const { clock, limiter, done } = setup({
             jobs: 2,
@@ -1978,7 +1981,7 @@ describe('implementation plan invariants and edge cases', () => {
         ]);
     });
 
-    it('does not add the time in a global lock to a bucket wait of a job', async () => {
+    it('excludes global lock time from per-job bucket wait', async () => {
         let callsOfA = 0;
         const { clock, limiter, started } = setup({
             concurrency: 2,
@@ -2006,7 +2009,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(result).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
     });
 
-    it('never stops for time waiting for a slot (WAIT_FOR_CHANGE) or for timed waits that only add up', async () => {
+    it('ignores WAIT_FOR_CHANGE duration and does not sum separate bucket waits against maxWaitMs', async () => {
         // Simulates external slot hold: closed from t=500 to t=20000.
         let isOpen = true;
         const listeners = new Set<() => void>();
@@ -2044,7 +2047,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(result).toEqual({ ok: true, data: { done: 1, failed: 0, released: 0, stoppedBy: 'empty' } });
     });
 
-    it('cumulative backoff_global totalWaitMs exceeding maxWaitMs stops the run and start({ force: true }) resets persisted lock', async () => {
+    it('stops when cumulative backoff_global wait exceeds maxWaitMs and resets lock on start({ force: true })', async () => {
         const open: Job[] = [{ id: 1 }, { id: 2 }];
         let failMode = true;
         const { clock, limiter, released, done } = setup({
@@ -2084,7 +2087,7 @@ describe('implementation plan invariants and edge cases', () => {
         ]);
     });
 
-    it('persisted lock exceeding maxWaitMs on start() resolves immediately without hanging, and start({ force: true }) recovers', async () => {
+    it('stops immediately on start() when persisted lock exceeds maxWaitMs and recovers with force', async () => {
         const open: Job[] = [{ id: 1 }];
         let shouldFail = true;
         const { clock, limiter, released, done } = setup({
@@ -2126,7 +2129,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(done).toEqual([[1, 'ok 1']]);
     });
 
-    it('stop() while waiting on an RPM bucket with nothing buffered or running resolves without hanging', async () => {
+    it('resolves stop() immediately when waiting on RPM bucket with no active or buffered jobs', async () => {
         const clock = createFakeClock();
         const bucket = createRPM(1);
         const open: Job[] = [{ id: 1 }, { id: 2 }];
@@ -2191,7 +2194,7 @@ describe('implementation plan invariants and edge cases', () => {
         },
     );
 
-    it('caps the internal buffer at concurrency when jobs are sleeping on retry_backoff', async () => {
+    it('caps buffer at concurrency when jobs sleep on retry_backoff', async () => {
         let fetches = 0;
         const open: Job[] = [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }];
         const { clock, limiter } = setup({
@@ -2219,7 +2222,7 @@ describe('implementation plan invariants and edge cases', () => {
         await clock.settle(runPromise);
     });
 
-    it('probe order: initiator and failed probe unshift ahead of retry_backoff items; concurrent backoff_global pushes behind; consecutiveFailures resets on unlock', async () => {
+    it('queues lock initiator and failed probe first, concurrent backoff_global behind, and resets consecutiveFailures on unlock', async () => {
         const resolvers = new Map<string, (res: JobResult<string>) => void>();
         const attempts = new Map<number, number>();
         const { clock, limiter, started } = setup({
@@ -2310,7 +2313,7 @@ describe('implementation plan invariants and edge cases', () => {
         await clock.settle(runPromise);
     });
 
-    it('no stall while locked: when waiting past lockUntil and buffer is full of sleeping retry_backoff items, scheduleNext wakes at earliest retryAt', async () => {
+    it('wakes at earliest retryAt when locked past lockUntil with only sleeping retries buffered', async () => {
         let job1Calls = 0;
         let job2Calls = 0;
         const { clock, limiter, started, done } = setup({
@@ -2359,7 +2362,7 @@ describe('implementation plan invariants and edge cases', () => {
         ]);
     });
 
-    it('backoff math: large failure counts (> 1024) with retryDelayMs: 0 never produce NaN or Infinity', async () => {
+    it('handles >1024 consecutive retries with retryDelayMs: 0 without NaN or Infinity', async () => {
         let calls = 0;
         const { clock, limiter, done } = setup({
             jobs: 1,
@@ -2380,7 +2383,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(calls).toBe(1_101);
     });
 
-    it('fails the run with BUCKET_FAILED when pre-fetch bucket getWaitMs() throws or returns invalid negative wait', async () => {
+    it('fails run with BUCKET_FAILED when pre-fetch getWaitMs() returns negative wait', async () => {
         const clock = createFakeClock();
         const badBucket = createBucket({
             getWaitMs: () => -5,
@@ -2430,7 +2433,7 @@ describe('implementation plan invariants and edge cases', () => {
         expect(firstBucket.getWaitMs({ requests: 1 }, 0)).toBe(0);
     });
 
-    it('covers wake() while locked > maxWaitMs, bucket wait > maxWaitMs (pre-fetch & buffered), Case 4a/4c during stop, and timeout rejection', async () => {
+    it('handles lock/bucket maxWaitMs, late failures during stop, and probe abort/timeout edges', async () => {
         // wake() is no-op when remaining lock duration exceeds maxWaitMs.
         const open1: Job[] = [{ id: 1 }];
         const { clock: c1, limiter: l1 } = setup({
@@ -2599,7 +2602,7 @@ describe('implementation plan invariants and edge cases', () => {
 });
 
 describe('concurrency: Infinity', () => {
-    it('starts every job at once when no bucket limits', async () => {
+    it('starts all jobs immediately when no bucket limits apply', async () => {
         let running = 0;
         let peak = 0;
         const { clock, limiter, started } = setup({
@@ -2646,7 +2649,7 @@ describe('concurrency: Infinity', () => {
         expect(peak).toBe(3);
     });
 
-    it('sends a single probe after backoff_global, then starts every waiting job at once', async () => {
+    it('sends a single probe after backoff_global, then dispatches all waiting jobs', async () => {
         let limited = false;
         const { clock, limiter, started } = setup({
             jobs: 4,
@@ -2672,7 +2675,7 @@ describe('concurrency: Infinity', () => {
         ]);
     });
 
-    it('keeps retrying jobs buffered without a cap and still fetches new ones', async () => {
+    it('buffers retrying jobs without cap while continuing to fetch', async () => {
         const attempts = new Map<number, number>();
         const { clock, limiter, started } = setup({
             jobs: 20,
@@ -2704,10 +2707,10 @@ describe('concurrency: Infinity', () => {
     });
 });
 
-describe('maxWaitMs of a global lock is a deadline', () => {
+describe('global lock maxWaitMs deadline', () => {
     const LOCK_429 = { type: 'backoff_global', message: '429', retryAfterMs: 500 } as const;
 
-    it('stops at the deadline instead of probing again after a retry_backoff wait past it', async () => {
+    it('stops at deadline instead of probing after retry_backoff past it', async () => {
         const started: string[] = [];
         const { clock, limiter, outcomes } = setup({
             jobs: 1,
@@ -2734,7 +2737,7 @@ describe('maxWaitMs of a global lock is a deadline', () => {
         expect(outcomes[0][1]).toMatchObject({ status: 'released', error: { code: 'MAX_WAIT_EXCEEDED' } });
     });
 
-    it('lets a probe running at the deadline decide: passing later, it unlocks and the run continues', async () => {
+    it('unlocks and continues when probe running across deadline succeeds', async () => {
         let attempts = 0;
         const { clock, limiter, started } = setup({
             jobs: 2,
@@ -2763,7 +2766,7 @@ describe('maxWaitMs of a global lock is a deadline', () => {
         expect(readLockState(limiter)?.status).toBe('unlocked');
     });
 
-    it('lets a probe running at the deadline decide: failing later, it stops the run when it returns', async () => {
+    it('stops run when probe running across deadline fails', async () => {
         const { clock, limiter, logs } = setup({
             jobs: 1,
             concurrency: 1,
@@ -2792,7 +2795,7 @@ describe('maxWaitMs of a global lock is a deadline', () => {
         });
     });
 
-    it('stops at once when the next probe certainly starts after the deadline', async () => {
+    it('stops immediately when next probe is guaranteed past deadline', async () => {
         const { clock, limiter, outcomes } = setup({
             jobs: 1,
             concurrency: 1,
@@ -2812,7 +2815,7 @@ describe('maxWaitMs of a global lock is a deadline', () => {
         expect(outcomes[0][1]).toMatchObject({ status: 'released', error: { code: 'MAX_WAIT_EXCEEDED' } });
     });
 
-    it('checks the deadline when the next retry is due, not earlier, while a job started before the lock still runs', async () => {
+    it('defers deadline stop until retry is due while a pre-lock job is still running', async () => {
         const { clock, limiter } = setup({
             jobs: 2,
             concurrency: 2,
@@ -2839,7 +2842,7 @@ describe('maxWaitMs of a global lock is a deadline', () => {
         });
     });
 
-    it('stops at the deadline while the probe waits for a concurrency slot held elsewhere', async () => {
+    it('stops at deadline while probe waits on externally held concurrency bucket', async () => {
         const shared = createConcurrencyBucket(1);
         const { clock, limiter, outcomes } = setup({
             jobs: 1,
@@ -2866,7 +2869,7 @@ describe('maxWaitMs of a global lock is a deadline', () => {
         shared.settle(held, {}, clock.now());
     });
 
-    it('does not stop early while the probe waits for a concurrency slot that may free before the deadline', async () => {
+    it('does not stop early while probe waits on concurrency bucket that may free before deadline', async () => {
         const shared = createConcurrencyBucket(2);
         const started: string[] = [];
         const { clock, limiter } = setup({
@@ -2899,7 +2902,7 @@ describe('maxWaitMs of a global lock is a deadline', () => {
         shared.settle(held[1], {}, clock.now());
     });
 
-    it('ends the run as empty when a job started before the lock returns after the deadline with nothing left to probe', async () => {
+    it('stops as empty when pre-lock job finishes after deadline with nothing left to probe', async () => {
         const { clock, limiter } = setup({
             jobs: 2,
             concurrency: 2,
@@ -2920,7 +2923,7 @@ describe('maxWaitMs of a global lock is a deadline', () => {
         expect(limiter.getStatus().lastStoppedBy).toBe('empty');
     });
 
-    it('stops at the deadline instead of letting a job started before the lock probe after it', async () => {
+    it('stops at deadline instead of letting pre-lock job probe afterward', async () => {
         const started: string[] = [];
         const { clock, limiter } = setup({
             jobs: 2,
@@ -2947,7 +2950,7 @@ describe('maxWaitMs of a global lock is a deadline', () => {
         });
     });
 
-    it('lets a backoff_global without retryAfterMs from a job started before the lock leave the lock to the probe', async () => {
+    it('lets pre-lock backoff_global without retryAfterMs probe at once without extending the lock', async () => {
         const started: string[] = [];
         const { clock, limiter } = setup({
             jobs: 2,
@@ -2970,5 +2973,1389 @@ describe('maxWaitMs of a global lock is a deadline', () => {
         // Lock expires at t=110; 503 at t=500 adds no wait and triggers job 2 probe.
         expect(started).toEqual(['1#1@0', '2#1@0', '1#2@110', '2#2@500']);
         expect(result).toEqual({ ok: true, data: { done: 1, failed: 1, released: 0, stoppedBy: 'empty' } });
+    });
+});
+
+describe('holdSlotUntilJobDone', () => {
+    /** setup() with holdSlotUntilJobDone enabled and configurable onJobDone delay. */
+    function holdSetup(jobDoneMs: (job: Job) => number, overrides: Parameters<typeof setup>[0] = {}) {
+        const settled: [number, number][] = [];
+        const context = setup({
+            holdSlotUntilJobDone: true,
+            onJobDone: async (job, result) => {
+                context.outcomes.push([job.id, result]);
+                if (result.status === 'released') {
+                    context.released.push(job.id);
+                } else {
+                    context.done.push([job.id, result.ok ? result.data : result.error.code]);
+                }
+                const ms = jobDoneMs(job);
+                if (ms > 0) {
+                    await sleep(context.clock, ms);
+                }
+                settled.push([job.id, context.clock.now()]);
+            },
+            ...overrides,
+        });
+        return { ...context, settled };
+    }
+
+    /** Costs failing a job before any attempt and their matching buckets. */
+    const NO_ATTEMPT_CASES = [
+        ['INVALID_COST', { tokens: Number.NaN }, () => []],
+        ['COST_EXCEEDS_LIMIT', { tokens: 500 }, () => [createTPM(100)]],
+    ] as const;
+
+    /**
+     * **setup() with holdSlotUntilJobDone and fixed entries**: tracks fetches, attempts, and onJobDone calls.
+     *
+     * - `fetchMs`: per-fetch delay
+     * - `process`: attempt handler (default: ok after 1000 ms)
+     * - `started`: `id#attempt@time` per attempt; `jobDone`: `[id, status/code, startTime]` per onJobDone
+     * - `outcomes`: `[id, outcome]` per onJobDone
+     * - `busy.peak`: max concurrent in-flight attempts plus active onJobDone calls
+     */
+    function entrySetup(
+        entries: FetchedJob<Job>[],
+        {
+            jobDoneMs = () => 500,
+            fetchMs = 0,
+            process,
+            ...overrides
+        }: Parameters<typeof setup>[0] & {
+            jobDoneMs?: (job: Job) => number;
+            fetchMs?: number;
+            process?: (job: Job, attempt: number, clock: FakeClock) => Promise<JobResult<string>> | JobResult<string>;
+        } = {},
+    ) {
+        const open = [...entries];
+        const started: string[] = [];
+        const jobDone: [number, string, number][] = [];
+        const infos: [number, AttemptInfo][] = [];
+        const busy = { now: 0, peak: 0 };
+        let fetches = 0;
+        function enter(): void {
+            busy.now++;
+            busy.peak = Math.max(busy.peak, busy.now);
+        }
+        const context = setup({
+            holdSlotUntilJobDone: true,
+            fetchJob: async () => {
+                fetches++;
+                if (fetchMs > 0) {
+                    await sleep(context.clock, fetchMs);
+                }
+                return open.shift() ?? null;
+            },
+            processJob: async (job, { attempt }) => {
+                started.push(`${job.id}#${attempt}@${context.clock.now()}`);
+                enter();
+                const result = process
+                    ? await process(job, attempt, context.clock)
+                    : await sleep(context.clock, 1_000).then((): JobResult<string> => ({ ok: true, data: 'ok' }));
+                busy.now--;
+                return result;
+            },
+            onJobDone: async (job, result, info) => {
+                jobDone.push([job.id, result.ok ? result.status : result.error.code, context.clock.now()]);
+                context.outcomes.push([job.id, result]);
+                infos.push([job.id, info]);
+                enter();
+                const ms = jobDoneMs(job);
+                if (ms > 0) {
+                    await sleep(context.clock, ms);
+                }
+                busy.now--;
+            },
+            ...overrides,
+        });
+        return {
+            ...context,
+            started,
+            jobDone,
+            infos,
+            busy,
+            get fetches() {
+                return fetches;
+            },
+        };
+    }
+
+    it('defaults to off and starts next job while onJobDone runs', async () => {
+        const { clock, limiter, started } = setup({ jobs: 3, concurrency: 1, onJobDone: () => sleep(clock, 500) });
+        await clock.settle(limiter.start());
+        expect(started.map(([, at]) => at)).toEqual([0, 1_000, 2_000]);
+    });
+
+    it('holds slot of finished job until onJobDone settles', async () => {
+        const { clock, limiter, started, jobs } = holdSetup(() => 500, { jobs: 3, concurrency: 1 });
+        const run = limiter.start();
+        await clock.advance(1_200);
+        // Job 1 finished at t=1000; onJobDone runs until t=1500.
+        expect(limiter.getStatus()).toMatchObject({ state: 'running', running: 0, buffered: 0 });
+        expect(limiter.isIdle()).toBe(false);
+        expect(jobs.fetches).toBe(1);
+        const result = await clock.settle(run);
+        expect(started.map(([, at]) => at)).toEqual([0, 1_500, 3_000]);
+        expect(result).toEqual({ ok: true, data: { done: 3, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('keeps jobs between processJob start and onJobDone end within concurrency', async () => {
+        let peak = 0;
+        const { clock, limiter, started, settled } = holdSetup(() => 300, {
+            jobs: 6,
+            concurrency: 2,
+            processJob: async (job) => {
+                started.push([job.id, clock.now()]);
+                peak = Math.max(peak, started.length - settled.length);
+                await sleep(clock, 1_000);
+                return { ok: true, data: `result ${job.id}` };
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(peak).toBe(2);
+        expect(started.map(([, at]) => at)).toEqual([0, 0, 1_300, 1_300, 2_600, 2_600]);
+        expect(result).toEqual({ ok: true, data: { done: 6, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('frees slot when onJobDone settles and finishes run without extra timer', async () => {
+        const { clock, limiter, started, settled } = holdSetup(() => 250, { jobs: 2, concurrency: 1 });
+        const result = await clock.settle(limiter.start());
+        expect(started).toEqual([
+            [1, 0],
+            [2, 1_250],
+        ]);
+        expect(settled).toEqual([
+            [1, 1_250],
+            [2, 2_500],
+        ]);
+        expect(clock.now()).toBe(2_500);
+        expect(result).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('holds slot during final attempt onAttempt', async () => {
+        const { clock, limiter, started } = holdSetup(() => 300, {
+            jobs: 2,
+            concurrency: 1,
+            onAttempt: () => sleep(clock, 200),
+        });
+        await clock.settle(limiter.start());
+        expect(started.map(([, at]) => at)).toEqual([0, 1_500]);
+    });
+
+    it('frees slot of retry_backoff attempt on return even while onAttempt runs', async () => {
+        const { clock, limiter, started } = holdSetup(() => 0, {
+            jobs: 2,
+            concurrency: 1,
+            maxBufferSize: 2,
+            processJob: async (job, { attempt }) => {
+                started.push([job.id, clock.now()]);
+                if (job.id === 1 && attempt === 1) {
+                    await sleep(clock, 100);
+                    return { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 5_000 } };
+                }
+                await sleep(clock, 1_000);
+                return { ok: true, data: `result ${job.id}` };
+            },
+            onAttempt: async (_job, result) => {
+                if (!result.ok) {
+                    await sleep(clock, 2_000);
+                }
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(started).toEqual([
+            [1, 0],
+            [2, 100],
+            [1, 5_100],
+        ]);
+        expect(result).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('frees slot of backoff_global attempt while lock waits for probe', async () => {
+        const started: string[] = [];
+        const { clock, limiter } = holdSetup(() => 0, {
+            jobs: 3,
+            concurrency: 2,
+            maxBufferSize: 2,
+            processJob: async (job, { attempt }) => {
+                started.push(`${job.id}#${attempt}@${clock.now()}`);
+                if (attempt === 1 && job.id <= 2) {
+                    await sleep(clock, job.id === 1 ? 10 : 50);
+                    return {
+                        ok: false,
+                        error: {
+                            type: 'backoff_global',
+                            message: '429',
+                            ...(job.id === 1 ? { retryAfterMs: 100 } : {}),
+                        },
+                    };
+                }
+                await sleep(clock, 10);
+                return { ok: true, data: `result ${job.id}` };
+            },
+            onAttempt: async (job, _result, info) => {
+                if (job.id === 2 && info.attempt === 1) {
+                    await sleep(clock, 1_000);
+                }
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        // Job 2 waits for onAttempt until t=1050 without holding a slot; job 3 takes it.
+        expect(started).toEqual(['1#1@0', '2#1@0', '1#2@110', '3#1@120', '2#2@1050']);
+        expect(result).toEqual({ ok: true, data: { done: 3, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it.each([
+        ['fatal', { type: 'fatal' }, {}, 'FATAL'],
+        ['exhausted retries', { type: 'retry_immediate' }, { maxRetries: 0 }, 'RETRIES_EXHAUSTED'],
+        [
+            'retry_backoff over maxWaitMs',
+            { type: 'retry_backoff', retryAfterMs: 5_000 },
+            { maxWaitMs: 1_000 },
+            'MAX_WAIT_EXCEEDED',
+        ],
+    ] as const)('holds slot of job failed by %s until onJobDone settles', async (_label, error, options, code) => {
+        const { clock, limiter, started, done } = holdSetup(() => 400, {
+            jobs: 2,
+            concurrency: 1,
+            ...options,
+            processJob: (job) => {
+                started.push([job.id, clock.now()]);
+                return job.id === 1
+                    ? { ok: false, error: { ...error, message: 'x' } }
+                    : { ok: true, data: `result ${job.id}` };
+            },
+        });
+        await clock.settle(limiter.start());
+        expect(started).toEqual([
+            [1, 0],
+            [2, 400],
+        ]);
+        expect(done).toEqual([
+            [1, code],
+            [2, 'result 2'],
+        ]);
+    });
+
+    it.each(NO_ATTEMPT_CASES)(
+        'holds slot during onJobDone for job failed with %s before attempt',
+        async (code, cost, buckets) => {
+            const entries = [1, 2, 3, 4, 5].map((id) => ({ job: { id }, cost }));
+            const context = entrySetup(entries, { concurrency: 2, buckets: buckets() });
+            const { clock, limiter, jobDone, busy } = context;
+            const run = limiter.start();
+            await clock.advance(100);
+            // Both slots held by onJobDone until t=500; no further fetch.
+            expect(context.fetches).toBe(2);
+            expect(limiter.getStatus()).toMatchObject({ state: 'running', running: 0, buffered: 0 });
+            expect(limiter.isIdle()).toBe(false);
+            const result = await clock.settle(run);
+            expect(jobDone).toEqual([
+                [1, code, 0],
+                [2, code, 0],
+                [3, code, 500],
+                [4, code, 500],
+                [5, code, 1_000],
+            ]);
+            expect(busy.peak).toBe(2);
+            expect(clock.now()).toBe(1_500);
+            expect(result).toEqual({ ok: true, data: { done: 0, failed: 5, released: 0, stoppedBy: 'empty' } });
+        },
+    );
+
+    it.each(NO_ATTEMPT_CASES)(
+        'runs onJobDone concurrently for %s jobs when option is off',
+        async (code, cost, buckets) => {
+            const entries = [1, 2, 3, 4, 5].map((id) => ({ job: { id }, cost }));
+            const { clock, limiter, jobDone, busy } = entrySetup(entries, {
+                concurrency: 2,
+                buckets: buckets(),
+                holdSlotUntilJobDone: false,
+            });
+            const result = await clock.settle(limiter.start());
+            expect(jobDone).toEqual([1, 2, 3, 4, 5].map((id) => [id, code, 0]));
+            expect(busy.peak).toBe(5);
+            expect(clock.now()).toBe(500);
+            expect(result).toEqual({ ok: true, data: { done: 0, failed: 5, released: 0, stoppedBy: 'empty' } });
+        },
+    );
+
+    it.each(NO_ATTEMPT_CASES)(
+        'starts next job after %s onJobDone settles with concurrency 1',
+        async (code, cost, buckets) => {
+            const { clock, limiter, started, jobDone } = entrySetup([{ job: { id: 1 }, cost }, { job: { id: 2 } }], {
+                concurrency: 1,
+                buckets: buckets(),
+                jobDoneMs: (job) => (job.id === 1 ? 500 : 0),
+            });
+            const result = await clock.settle(limiter.start());
+            expect(started).toEqual(['2#1@500']);
+            expect(jobDone).toEqual([
+                [1, code, 0],
+                [2, 'done', 1_500],
+            ]);
+            expect(clock.now()).toBe(1_500);
+            expect(result).toEqual({ ok: true, data: { done: 1, failed: 1, released: 0, stoppedBy: 'empty' } });
+        },
+    );
+
+    it.each(NO_ATTEMPT_CASES)(
+        'keeps attempts plus onJobDone within concurrency when %s jobs are interleaved',
+        async (code, cost, buckets) => {
+            const entries = [1, 2, 3, 4, 5].map((id) => (id % 2 === 0 ? { job: { id }, cost } : { job: { id } }));
+            const { clock, limiter, started, jobDone, busy } = entrySetup(entries, {
+                concurrency: 2,
+                buckets: buckets(),
+            });
+            const result = await clock.settle(limiter.start());
+            expect(started).toEqual(['1#1@0', '3#1@500', '5#1@2000']);
+            expect(jobDone).toEqual([
+                [2, code, 0],
+                [1, 'done', 1_000],
+                [3, 'done', 1_500],
+                [4, code, 1_500],
+                [5, 'done', 3_000],
+            ]);
+            expect(busy.peak).toBe(2);
+            expect(result).toEqual({ ok: true, data: { done: 3, failed: 2, released: 0, stoppedBy: 'empty' } });
+        },
+    );
+
+    it.each(NO_ATTEMPT_CASES)(
+        'stop() during held %s onJobDone stops fetching and resolves after hook',
+        async (code, cost, buckets) => {
+            const entries = [{ job: { id: 1 }, cost }, { job: { id: 2 } }, { job: { id: 3 } }, { job: { id: 4 } }];
+            const context = entrySetup(entries, {
+                concurrency: 2,
+                buckets: buckets(),
+                jobDoneMs: (job) => (job.id === 1 ? 1_500 : 0),
+            });
+            const { clock, limiter, started, jobDone } = context;
+            const resolvedAt: number[] = [];
+            function recordTime<T>(value: T): T {
+                resolvedAt.push(clock.now());
+                return value;
+            }
+            const run = limiter.start().then(recordTime);
+            await clock.advance(200);
+            const stopped = limiter.stop().then(recordTime);
+            const [result, stopResult] = await clock.settle(Promise.all([run, stopped]));
+            const summary = { ok: true, data: { done: 1, failed: 1, released: 0, stoppedBy: 'stop' } };
+            expect(result).toEqual(summary);
+            expect(stopResult).toEqual(summary);
+            expect(resolvedAt).toEqual([1_500, 1_500]);
+            expect(context.fetches).toBe(2);
+            const next = await clock.settle(limiter.start());
+            expect(next).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
+            expect(started).toEqual(['2#1@0', '3#1@1500', '4#1@1500']);
+            expect(jobDone.slice(0, 2)).toEqual([
+                [1, code, 0],
+                [2, 'done', 1_000],
+            ]);
+        },
+    );
+
+    /** Job 1 retries at t=200 while invalid-cost job 2 is fetched (t=150..250). */
+    function retryDuringFetch(overrides: Parameters<typeof entrySetup>[1] = {}) {
+        return entrySetup([{ job: { id: 1 } }, { job: { id: 2 }, cost: { tokens: Number.NaN } }], {
+            concurrency: 1,
+            maxBufferSize: 2,
+            fetchMs: 100,
+            jobDoneMs: () => 300,
+            process: async (job, attempt, clock) => {
+                await sleep(clock, attempt === 1 ? 50 : 500);
+                return attempt === 1
+                    ? { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 50 } }
+                    : { ok: true, data: `result ${job.id}` };
+            },
+            ...overrides,
+        });
+    }
+
+    it('defers INVALID_COST failure until slot frees when retry took it mid-fetch', async () => {
+        const { clock, limiter, started, jobDone, outcomes, busy } = retryDuringFetch();
+        const run = limiter.start();
+        await clock.advance(300);
+        expect(limiter.getStatus()).toMatchObject({ running: 1, buffered: 1 });
+        const result = await clock.settle(run);
+        expect(started).toEqual(['1#1@100', '1#2@200']);
+        expect(jobDone).toEqual([
+            [1, 'done', 700],
+            [2, 'INVALID_COST', 1_000],
+        ]);
+        expect(outcomes.find(([id]) => id === 2)?.[1]).toMatchObject({
+            ok: false,
+            status: 'failed',
+            error: { code: 'INVALID_COST', cause: { tokens: Number.NaN } },
+        });
+        expect(busy.peak).toBe(1);
+        // Final fetch (t=1300..1400) returns null.
+        expect(clock.now()).toBe(1_400);
+        expect(result).toEqual({ ok: true, data: { done: 1, failed: 1, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('fails INVALID_COST immediately on fetch when option is off even with all slots full', async () => {
+        const { clock, limiter, started, jobDone } = retryDuringFetch({ holdSlotUntilJobDone: false });
+        const run = limiter.start();
+        await clock.advance(300);
+        expect(limiter.getStatus()).toMatchObject({ running: 1, buffered: 0 });
+        const result = await clock.settle(run);
+        expect(started).toEqual(['1#1@100', '1#2@200']);
+        expect(jobDone).toEqual([
+            [2, 'INVALID_COST', 250],
+            [1, 'done', 700],
+        ]);
+        expect(result).toEqual({ ok: true, data: { done: 1, failed: 1, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('releases buffered INVALID_COST job on stop() instead of failing it', async () => {
+        const { clock, limiter, jobDone, infos } = retryDuringFetch();
+        const run = limiter.start();
+        await clock.advance(300);
+        void limiter.stop();
+        const result = await clock.settle(run);
+        expect(jobDone).toEqual([
+            [2, 'STOPPED', 300],
+            [1, 'done', 700],
+        ]);
+        expect(infos[0]).toEqual([2, { attempt: 0, cost: { requests: 1 }, durationMs: 0, willRetry: false }]);
+        expect(clock.now()).toBe(1_000);
+        expect(result).toEqual({ ok: true, data: { done: 1, failed: 0, released: 1, stoppedBy: 'stop' } });
+    });
+
+    it('releases buffered INVALID_COST job with MAX_WAIT_EXCEEDED on maxWaitMs stop', async () => {
+        const { clock, limiter, jobDone, infos } = retryDuringFetch({
+            maxWaitMs: 1_000,
+            process: async (_job, attempt, clock) => {
+                await sleep(clock, attempt === 1 ? 50 : 500);
+                return attempt === 1
+                    ? { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 50 } }
+                    : { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 5_000 } };
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(jobDone).toEqual([
+            [2, 'MAX_WAIT_EXCEEDED', 700],
+            [1, 'MAX_WAIT_EXCEEDED', 700],
+        ]);
+        expect(infos[0]).toEqual([2, expect.objectContaining({ attempt: 0, willRetry: false })]);
+        expect(result).toEqual({
+            ok: true,
+            data: { done: 0, failed: 0, released: 2, stoppedBy: 'max_wait_exceeded' },
+        });
+    });
+
+    it.each(NO_ATTEMPT_CASES)(
+        'keeps lock waiting during held %s onJobDone and probes once it settles',
+        async (code, cost, buckets) => {
+            const entries = [{ job: { id: 1 } }, { job: { id: 2 }, cost }, { job: { id: 3 } }];
+            const { clock, limiter, started, jobDone } = entrySetup(entries, {
+                concurrency: 1,
+                buckets: buckets(),
+                jobDoneMs: () => 400,
+                process: (job, attempt) => {
+                    if (job.id === 1) {
+                        return attempt === 1
+                            ? { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 100 } }
+                            : { ok: false, error: { type: 'fatal', message: 'bad input' } };
+                    }
+                    return { ok: true, data: `result ${job.id}` };
+                },
+            });
+            const run = limiter.start();
+            await clock.advance(700);
+            expect(readLockState(limiter)?.status).toBe('waiting');
+            expect(limiter.getStatus().state).toBe('locked');
+            const result = await clock.settle(run);
+            expect(started).toEqual(['1#1@0', '1#2@100', '3#1@900']);
+            expect(jobDone).toEqual([
+                [1, 'FATAL', 100],
+                [2, code, 500],
+                [3, 'done', 900],
+            ]);
+            expect(clock.now()).toBe(1_300);
+            expect(result).toEqual({ ok: true, data: { done: 1, failed: 2, released: 0, stoppedBy: 'empty' } });
+            expect(readLockState(limiter)?.status).toBe('unlocked');
+        },
+    );
+
+    it('buffers INVALID_COST job fetched during global lock until probe passes', async () => {
+        const { clock, limiter, started, jobDone } = entrySetup(
+            [{ job: { id: 1 } }, { job: { id: 2 }, cost: { tokens: Number.NaN } }],
+            {
+                concurrency: 2,
+                fetchMs: 100,
+                jobDoneMs: () => 100,
+                process: async (job, attempt, clock) => {
+                    await sleep(clock, 50);
+                    return attempt === 1
+                        ? { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 5_000 } }
+                        : { ok: true, data: `result ${job.id}` };
+                },
+            },
+        );
+        const run = limiter.start();
+        // Lock active t=150..5150; job 2 fetch returns at t=200.
+        await clock.advance(300);
+        expect(limiter.getStatus()).toMatchObject({ state: 'locked', running: 0, buffered: 2, lockUntil: 5_150 });
+        expect(jobDone).toEqual([]);
+        const result = await clock.settle(run);
+        expect(started).toEqual(['1#1@100', '1#2@5150']);
+        // Probe unlocks at t=5200, freeing the second slot for job 2.
+        expect(jobDone).toEqual([
+            [2, 'INVALID_COST', 5_200],
+            [1, 'done', 5_200],
+        ]);
+        expect(result).toEqual({ ok: true, data: { done: 1, failed: 1, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('keeps INVALID_COST job buffered behind earlier ready retry waiting on bucket', async () => {
+        const open: FetchedJob<Job>[] = [
+            { job: { id: 1 }, cost: { tokens: 80 } },
+            { job: { id: 2 }, cost: { tokens: Number.NaN } },
+        ];
+        const started: string[] = [];
+        const jobDone: [number, string, number][] = [];
+        let fetches = 0;
+        const { clock, limiter } = setup({
+            concurrency: 2,
+            maxBufferSize: 2,
+            buckets: [createTPM(100)],
+            holdSlotUntilJobDone: true,
+            fetchJob: async () => {
+                fetches++;
+                // Second fetch takes t=0..150; job 1 requeues at t=50 and is ready at t=150.
+                if (fetches === 2) {
+                    await sleep(clock, 150);
+                }
+                return open.shift() ?? null;
+            },
+            processJob: async (job, { attempt }): Promise<JobResult<string>> => {
+                started.push(`${job.id}#${attempt}@${clock.now()}`);
+                await sleep(clock, 50);
+                return attempt === 1
+                    ? { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 100 } }
+                    : { ok: true, data: 'ok' };
+            },
+            onJobDone: (job, result) => {
+                jobDone.push([job.id, result.ok ? result.status : result.error.code, clock.now()]);
+            },
+        });
+        const run = limiter.start();
+        await clock.advance(1_000);
+        // Job 1 waits for 80 tokens booked at t=50 despite one free slot.
+        expect(limiter.getStatus()).toMatchObject({ state: 'running', running: 0, buffered: 2 });
+        expect(jobDone).toEqual([]);
+        const result = await clock.settle(run);
+        expect(started).toEqual(['1#1@0', '1#2@60050']);
+        expect(jobDone).toEqual([
+            [2, 'INVALID_COST', 60_050],
+            [1, 'done', 60_100],
+        ]);
+        expect(result).toEqual({ ok: true, data: { done: 1, failed: 1, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it.each(NO_ATTEMPT_CASES)('frees slot when %s onJobDone rejects', async (code, cost, buckets) => {
+        const { clock, limiter, started, logs } = entrySetup([{ job: { id: 1 }, cost }, { job: { id: 2 } }], {
+            concurrency: 1,
+            buckets: buckets(),
+            onJobDone: async (job) => {
+                if (job.id === 1) {
+                    await sleep(clock, 200);
+                    throw new Error('db down');
+                }
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(started).toEqual(['2#1@200']);
+        expect(logs.filter((entry) => entry.code === 'HOOK_FAILED').map((entry) => entry.data)).toEqual([
+            expect.objectContaining({ job: { id: 1 }, outcome: expect.objectContaining({ status: 'failed' }) }),
+        ]);
+        expect(logs.find((entry) => entry.code === code)).toBeDefined();
+        expect(result).toEqual({ ok: true, data: { done: 1, failed: 1, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('reserves no bucket capacity for INVALID_COST job', async () => {
+        const { clock, limiter, started, jobDone } = entrySetup(
+            [{ job: { id: 1 }, cost: { tokens: Number.NaN } }, { job: { id: 2 } }],
+            { concurrency: 2, buckets: [createRPM(1)] },
+        );
+        const result = await clock.settle(limiter.start());
+        expect(started).toEqual(['2#1@0']);
+        expect(jobDone).toEqual([
+            [1, 'INVALID_COST', 0],
+            [2, 'done', 1_000],
+        ]);
+        expect(result).toEqual({ ok: true, data: { done: 1, failed: 1, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('stop() during held onJobDone stops fetching, releases buffered jobs, and awaits hook', async () => {
+        const { clock, limiter, started, released, jobs } = holdSetup((job) => (job.id === 1 ? 4_500 : 0), {
+            jobs: 5,
+            concurrency: 2,
+            maxBufferSize: 2,
+            processJob: async (job) => {
+                started.push([job.id, clock.now()]);
+                if (job.id === 2) {
+                    await sleep(clock, 100);
+                    return { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 10_000 } };
+                }
+                await sleep(clock, job.id === 1 ? 500 : 3_000);
+                return { ok: true, data: `result ${job.id}` };
+            },
+        });
+        const resolvedAt: number[] = [];
+        function recordTime<T>(value: T): T {
+            resolvedAt.push(clock.now());
+            return value;
+        }
+        const run = limiter.start().then(recordTime);
+        // Job 1 holds slot t=500..5000; job 3 runs until t=3100; job 2 awaits retry.
+        await clock.advance(1_000);
+        const stopped = limiter.stop().then(recordTime);
+        const [result, stopResult] = await clock.settle(Promise.all([run, stopped]));
+        expect(started).toEqual([
+            [1, 0],
+            [2, 0],
+            [3, 100],
+        ]);
+        expect(released).toEqual([2]);
+        expect(jobs.open).toHaveLength(2);
+        const summary = { ok: true, data: { done: 2, failed: 0, released: 1, stoppedBy: 'stop' } };
+        expect(result).toEqual(summary);
+        expect(stopResult).toEqual(summary);
+        expect(resolvedAt).toEqual([5_000, 5_000]);
+    });
+
+    it('stop({ abort: true }) during held onJobDone aborts other attempt and awaits hooks', async () => {
+        const { clock, limiter, started, released } = holdSetup((job) => (job.id === 1 ? 1_000 : 0), {
+            jobs: 3,
+            concurrency: 2,
+            processJob: async (job, { signal }): Promise<JobResult<string>> => {
+                started.push([job.id, clock.now()]);
+                if (job.id === 1) {
+                    await sleep(clock, 100);
+                    return { ok: true, data: 'result 1' };
+                }
+                return new Promise<JobResult<string>>((resolve) => {
+                    signal.addEventListener('abort', () => {
+                        resolve({ ok: false, error: { type: 'retry_immediate', message: 'aborted' } });
+                    });
+                });
+            },
+        });
+        let resolvedAt = -1;
+        const run = limiter.start().then((result) => {
+            resolvedAt = clock.now();
+            return result;
+        });
+        await clock.advance(200);
+        void limiter.stop({ abort: true });
+        const result = await clock.settle(run);
+        expect(started).toEqual([
+            [1, 0],
+            [2, 0],
+        ]);
+        expect(released).toEqual([2]);
+        expect(result).toEqual({ ok: true, data: { done: 1, failed: 0, released: 1, stoppedBy: 'stop' } });
+        expect(resolvedAt).toBe(1_100);
+    });
+
+    it('restores full concurrency on next start() after stop during held onJobDone', async () => {
+        const { clock, limiter, started } = holdSetup((job) => (job.id <= 2 ? 500 : 0), { jobs: 4, concurrency: 2 });
+        const run = limiter.start();
+        await clock.advance(1_200);
+        void limiter.stop();
+        expect(await clock.settle(run)).toEqual({
+            ok: true,
+            data: { done: 2, failed: 0, released: 0, stoppedBy: 'stop' },
+        });
+        expect(clock.now()).toBe(1_500);
+        const next = await clock.settle(limiter.start());
+        expect(next).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
+        expect(started).toEqual([
+            [1, 0],
+            [2, 0],
+            [3, 1_500],
+            [4, 1_500],
+        ]);
+    });
+
+    it('unlocks immediately on probe success while holding probe slot until onJobDone settles', async () => {
+        const started: string[] = [];
+        const { clock, limiter } = holdSetup((job) => (job.id === 1 ? 500 : 0), {
+            jobs: 4,
+            concurrency: 2,
+            processJob: async (job, { attempt }) => {
+                started.push(`${job.id}#${attempt}@${clock.now()}`);
+                if (job.id === 1 && attempt === 1) {
+                    await sleep(clock, 10);
+                    return { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 100 } };
+                }
+                await sleep(clock, job.id <= 2 ? 50 : 1_000);
+                return { ok: true, data: `result ${job.id}` };
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        // Probe unlocks at t=160: job 3 takes free slot, job 4 waits for probe onJobDone.
+        expect(started).toEqual(['1#1@0', '2#1@0', '1#2@110', '3#1@160', '4#1@660']);
+        expect(result).toEqual({ ok: true, data: { done: 4, failed: 0, released: 0, stoppedBy: 'empty' } });
+        expect(readLockState(limiter)?.status).toBe('unlocked');
+    });
+
+    it('starts next probe after failed probe onJobDone settles with concurrency 1', async () => {
+        const { clock, limiter, started, done } = holdSetup((job) => (job.id === 1 ? 400 : 0), {
+            jobs: 2,
+            concurrency: 1,
+            processJob: (job, { attempt }) => {
+                started.push([job.id, clock.now()]);
+                if (job.id === 1) {
+                    return attempt === 1
+                        ? { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 100 } }
+                        : { ok: false, error: { type: 'fatal', message: 'bad input' } };
+                }
+                return { ok: true, data: `result ${job.id}` };
+            },
+        });
+        const run = limiter.start();
+        await clock.advance(300);
+        expect(readLockState(limiter)?.status).toBe('waiting');
+        const result = await clock.settle(run);
+        expect(started).toEqual([
+            [1, 0],
+            [1, 100],
+            [2, 500],
+        ]);
+        expect(done).toEqual([
+            [1, 'FATAL'],
+            [2, 'result 2'],
+        ]);
+        expect(result).toEqual({ ok: true, data: { done: 1, failed: 1, released: 0, stoppedBy: 'empty' } });
+        expect(readLockState(limiter)?.status).toBe('unlocked');
+    });
+
+    it('resolves maxWaitMs stop after held onJobDone settles', async () => {
+        const { clock, limiter, outcomes } = holdSetup(() => 300, {
+            jobs: 2,
+            concurrency: 1,
+            maxWaitMs: 1_000,
+            processJob: () => ({
+                ok: false,
+                error: { type: 'backoff_global', message: 'quota', retryAfterMs: 5_000 },
+            }),
+        });
+        const result = await clock.settle(limiter.start());
+        expect(clock.now()).toBe(300);
+        expect(result).toEqual({
+            ok: true,
+            data: { done: 0, failed: 0, released: 1, stoppedBy: 'max_wait_exceeded' },
+        });
+        expect(outcomes).toEqual([
+            [
+                1,
+                {
+                    ok: false,
+                    status: 'released',
+                    error: expect.objectContaining({
+                        code: 'MAX_WAIT_EXCEEDED',
+                        cause: { type: 'backoff_global', message: 'quota', retryAfterMs: 5_000 },
+                    }),
+                },
+            ],
+        ]);
+    });
+
+    it('stops with max_wait_exceeded when failed probe onJobDone settles past lock deadline', async () => {
+        const { clock, limiter, started, jobs, logs } = holdSetup((job) => (job.id === 1 ? 2_000 : 0), {
+            jobs: 3,
+            concurrency: 1,
+            maxWaitMs: 1_000,
+            processJob: (job, { attempt }) => {
+                started.push([job.id, clock.now()]);
+                return attempt === 1
+                    ? { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 100 } }
+                    : { ok: false, error: { type: 'fatal', message: 'bad input' } };
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        // Deadline (t=1000) passes while probe onJobDone holds the only slot until t=2100.
+        expect(started).toEqual([
+            [1, 0],
+            [1, 100],
+        ]);
+        expect(clock.now()).toBe(2_100);
+        expect(result).toEqual({
+            ok: true,
+            data: { done: 0, failed: 1, released: 0, stoppedBy: 'max_wait_exceeded' },
+        });
+        expect(logs.find((entry) => entry.code === 'MAX_WAIT_EXCEEDED')?.data).toEqual({
+            waitMs: 2_100,
+            maxWaitMs: 1_000,
+        });
+        expect(jobs.open).toHaveLength(2);
+    });
+
+    it('fetches job announced via wake() during held onJobDone once slot frees', async () => {
+        let resolved = false;
+        const { clock, limiter, started, jobs } = holdSetup((job) => (job.id === 1 ? 1_000 : 0), {
+            jobs: 1,
+            concurrency: 1,
+            maxBufferSize: 2,
+            processJob: (job, { attempt }) => {
+                started.push([job.id, clock.now()]);
+                return job.id === 1 && attempt === 1
+                    ? { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 500 } }
+                    : { ok: true, data: `result ${job.id}` };
+            },
+        });
+        const run = limiter.start().then((result) => {
+            resolved = true;
+            return result;
+        });
+        // Source returned empty at t=0; job 1 holds slot t=500..1500.
+        await clock.advance(700);
+        jobs.open.push({ id: 2 });
+        limiter.wake();
+        await clock.advance(300);
+        expect(resolved).toBe(false);
+        expect(started).toEqual([
+            [1, 0],
+            [1, 500],
+        ]);
+        const result = await clock.settle(run);
+        expect(started).toEqual([
+            [1, 0],
+            [1, 500],
+            [2, 1_500],
+        ]);
+        expect(result).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('keeps unsettled jobs within concurrency + maxBufferSize and fetches serially', async () => {
+        const open: Job[] = Array.from({ length: 8 }, (_, i) => ({ id: i + 1 }));
+        let fetching = 0;
+        let peakFetching = 0;
+        let unsettled = 0;
+        let peakUnsettled = 0;
+        const { clock, limiter, done } = setup({
+            concurrency: 2,
+            maxBufferSize: 1,
+            holdSlotUntilJobDone: true,
+            fetchJob: async () => {
+                fetching++;
+                peakFetching = Math.max(peakFetching, fetching);
+                await sleep(clock, 50);
+                fetching--;
+                const job = open.shift();
+                if (!job) {
+                    return null;
+                }
+                unsettled++;
+                peakUnsettled = Math.max(peakUnsettled, unsettled);
+                return { job };
+            },
+            processJob: async (job, { attempt }) => {
+                await sleep(clock, 100);
+                return job.id % 2 === 1 && attempt === 1
+                    ? { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 30 } }
+                    : { ok: true, data: `result ${job.id}` };
+            },
+            onJobDone: async (job, result) => {
+                await sleep(clock, 1_000);
+                unsettled--;
+                done.push([job.id, result.ok ? result.data : result.error.code]);
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(result).toEqual({ ok: true, data: { done: 8, failed: 0, released: 0, stoppedBy: 'empty' } });
+        expect(done).toHaveLength(8);
+        expect(peakFetching).toBe(1);
+        expect(peakUnsettled).toBe(2);
+    });
+
+    it('starts all jobs immediately with concurrency Infinity', async () => {
+        const { clock, limiter, started } = holdSetup(() => 500, {
+            jobs: 10,
+            concurrency: Number.POSITIVE_INFINITY,
+        });
+        const result = await clock.settle(limiter.start());
+        expect(started.map(([, at]) => at)).toEqual(Array.from({ length: 10 }, () => 0));
+        expect(result).toEqual({ ok: true, data: { done: 10, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('counts held slot alongside ready retry awaiting onAttempt before fetching', async () => {
+        const started: string[] = [];
+        const { clock, limiter, jobs } = holdSetup((job) => (job.id === 1 ? 500 : 0), {
+            jobs: 4,
+            concurrency: 2,
+            maxBufferSize: 2,
+            processJob: async (job, { attempt }) => {
+                started.push(`${job.id}#${attempt}@${clock.now()}`);
+                if (job.id === 2 && attempt === 1) {
+                    await sleep(clock, 20);
+                    return { ok: false, error: { type: 'retry_immediate', message: 'x' } };
+                }
+                await sleep(clock, job.id === 1 ? 10 : 1_000);
+                return { ok: true, data: `result ${job.id}` };
+            },
+            onAttempt: async (job, _result, info) => {
+                if (job.id === 2 && info.attempt === 1) {
+                    await sleep(clock, 1_000);
+                }
+            },
+        });
+        const run = limiter.start();
+        // Job 1 holds slot until t=510; job 2 reserves other slot for retry until t=1020.
+        await clock.advance(300);
+        expect(jobs.fetches).toBe(2);
+        expect(limiter.getStatus()).toMatchObject({ running: 0, buffered: 1 });
+        await clock.advance(210);
+        expect(jobs.fetches).toBe(3);
+        const result = await clock.settle(run);
+        expect(started).toEqual(['1#1@0', '2#1@0', '3#1@510', '2#2@1020', '4#1@1510']);
+        expect(result).toEqual({ ok: true, data: { done: 4, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('does not dispatch ready buffered retry while all slots are held or busy', async () => {
+        const started: string[] = [];
+        const { clock, limiter } = holdSetup((job) => (job.id === 1 ? 500 : 0), {
+            jobs: 3,
+            concurrency: 2,
+            maxBufferSize: 2,
+            processJob: async (job, { attempt }) => {
+                started.push(`${job.id}#${attempt}@${clock.now()}`);
+                if (job.id === 1) {
+                    await sleep(clock, 10);
+                    return { ok: true, data: `result ${job.id}` };
+                }
+                if (job.id === 2 && attempt === 1) {
+                    await sleep(clock, 20);
+                    return { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 100 } };
+                }
+                await sleep(clock, 1_000);
+                return { ok: true, data: `result ${job.id}` };
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        // Job 1 holds slot t=10..510; job 3 takes job 2's slot at t=20; job 2 retry due at t=120.
+        expect(started).toEqual(['1#1@0', '2#1@0', '3#1@20', '2#2@510']);
+        expect(result).toEqual({ ok: true, data: { done: 3, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it.each([
+        ['onJobDone rejects', 'onJobDone'],
+        ['final onAttempt throws', 'onAttempt'],
+    ] as const)('frees slot when %s', async (_label, hook) => {
+        const { clock, limiter, started, logs } = setup({
+            jobs: 2,
+            concurrency: 1,
+            holdSlotUntilJobDone: true,
+            [hook]: async () => {
+                await sleep(clock, 200);
+                throw new Error('db down');
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(started.map(([, at]) => at)).toEqual([0, 1_200]);
+        expect(logs.filter((entry) => entry.code === 'HOOK_FAILED').map((entry) => entry.message)).toEqual([
+            `${hook} threw.`,
+            `${hook} threw.`,
+        ]);
+        expect(result).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('resolves FETCH_FAILED run after held onJobDone and restores all slots on next start()', async () => {
+        let calls = 0;
+        const { clock, limiter, started } = holdSetup((job) => (job.id === 1 ? 1_000 : 0), {
+            concurrency: 2,
+            fetchJob: async () => {
+                calls++;
+                if (calls === 2) {
+                    await sleep(clock, 500);
+                    throw new Error('db gone');
+                }
+                return calls <= 4 ? { job: { id: calls === 1 ? 1 : calls - 1 } } : null;
+            },
+            processJob: async (job) => {
+                started.push([job.id, clock.now()]);
+                await sleep(clock, job.id === 1 ? 100 : 1_000);
+                return { ok: true, data: `result ${job.id}` };
+            },
+        });
+        const failed = await clock.settle(limiter.start());
+        expect(failed).toMatchObject({ ok: false, error: { code: 'FETCH_FAILED' } });
+        // fetchJob threw at t=500 while job 1 held slot until t=1100.
+        expect(clock.now()).toBe(1_100);
+        const next = await clock.settle(limiter.start());
+        expect(next).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
+        expect(started).toEqual([
+            [1, 0],
+            [2, 1_100],
+            [3, 1_100],
+        ]);
+    });
+
+    it('keeps pre-lock job slot held without unlocking while probe uses free slot', async () => {
+        const started: string[] = [];
+        const { clock, limiter } = holdSetup((job) => (job.id === 2 ? 1_000 : 0), {
+            jobs: 4,
+            concurrency: 2,
+            processJob: async (job, { attempt }) => {
+                started.push(`${job.id}#${attempt}@${clock.now()}`);
+                if (job.id === 1 && attempt === 1) {
+                    await sleep(clock, 10);
+                    return { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 100 } };
+                }
+                await sleep(clock, job.id === 2 ? 50 : 10);
+                return { ok: true, data: `result ${job.id}` };
+            },
+        });
+        const run = limiter.start();
+        await clock.advance(60);
+        // Pre-lock job 2 finished at t=50 and holds slot until t=1050.
+        expect(readLockState(limiter)?.status).toBe('waiting');
+        const result = await clock.settle(run);
+        // Unlock at t=120 leaves one free slot; job 4 waits for job 3.
+        expect(started).toEqual(['1#1@0', '2#1@0', '1#2@110', '3#1@120', '4#1@130']);
+        expect(result).toEqual({ ok: true, data: { done: 4, failed: 0, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('starts probe as soon as first held slot frees past lockUntil', async () => {
+        const started: string[] = [];
+        const { clock, limiter } = holdSetup((job) => (job.id === 1 ? 300 : job.id === 2 ? 200 : 0), {
+            jobs: 4,
+            concurrency: 2,
+            processJob: async (job, { attempt }) => {
+                started.push(`${job.id}#${attempt}@${clock.now()}`);
+                if (job.id === 1) {
+                    if (attempt === 1) {
+                        await sleep(clock, 10);
+                        return { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 100 } };
+                    }
+                    return { ok: false, error: { type: 'fatal', message: 'bad input' } };
+                }
+                await sleep(clock, job.id === 2 ? 50 : 10);
+                return { ok: true, data: `result ${job.id}` };
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        // From t=110, job 2 (until t=250) and failed probe job 1 (until t=410) hold both slots.
+        expect(started).toEqual(['1#1@0', '2#1@0', '1#2@110', '3#1@250', '4#1@260']);
+        expect(result).toEqual({ ok: true, data: { done: 3, failed: 1, released: 0, stoppedBy: 'empty' } });
+    });
+
+    it('settles shared concurrency bucket on processJob return rather than onJobDone end', async () => {
+        const clock = createFakeClock();
+        const shared = createConcurrencyBucket(1);
+        const starts: string[] = [];
+        const a = createLimiter<Job, string>({
+            clock,
+            holdSlotUntilJobDone: true,
+            buckets: [shared],
+            fetchJob: source(1).fetchJob,
+            processJob: async () => {
+                starts.push(`a@${clock.now()}`);
+                await sleep(clock, 100);
+                return { ok: true, data: '' };
+            },
+            onJobDone: () => sleep(clock, 1_000),
+        });
+        const b = createLimiter<Job, string>({
+            clock,
+            buckets: [shared],
+            fetchJob: source(1).fetchJob,
+            processJob: async () => {
+                starts.push(`b@${clock.now()}`);
+                await sleep(clock, 100);
+                return { ok: true, data: '' };
+            },
+        });
+        const results = await clock.settle(Promise.all([a.start(), b.start()]));
+        expect(starts).toEqual(['a@0', 'b@100']);
+        expect(results.map((result) => result.ok && result.data.done)).toEqual([1, 1]);
+    });
+});
+
+describe('willRetry in AttemptInfo', () => {
+    /** setup() tracking `[id, attempt, willRetry]` and `[id, status/code, willRetry]`. */
+    function track(overrides: Parameters<typeof setup>[0] = {}) {
+        const attempts: [number, number, boolean][] = [];
+        const finals: [number, string, boolean][] = [];
+        const context = setup({
+            onAttempt: (job, _result, info) => {
+                attempts.push([job.id, info.attempt, info.willRetry]);
+            },
+            onJobDone: (job, result, info) => {
+                finals.push([job.id, result.ok ? result.status : result.error.code, info.willRetry]);
+            },
+            ...overrides,
+        });
+        return { ...context, attempts, finals };
+    }
+
+    type Case = [
+        string,
+        JobResult<string>[],
+        Partial<LimiterOptions<Job, string>>,
+        [number, number, boolean][],
+        string,
+    ];
+
+    const CASES: Case[] = [
+        ['done', [{ ok: true, data: 'ok' }], {}, [[1, 1, false]], 'done'],
+        ['fatal', [{ ok: false, error: { type: 'fatal', message: 'x' } }], {}, [[1, 1, false]], 'FATAL'],
+        [
+            'retry_backoff, then ok',
+            [
+                { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 10 } },
+                { ok: true, data: 'ok' },
+            ],
+            {},
+            [
+                [1, 1, true],
+                [1, 2, false],
+            ],
+            'done',
+        ],
+        [
+            'retry_immediate, then ok',
+            [
+                { ok: false, error: { type: 'retry_immediate', message: 'x' } },
+                { ok: true, data: 'ok' },
+            ],
+            {},
+            [
+                [1, 1, true],
+                [1, 2, false],
+            ],
+            'done',
+        ],
+        [
+            'backoff_global, then ok',
+            [
+                { ok: false, error: { type: 'backoff_global', message: 'x', retryAfterMs: 10 } },
+                { ok: true, data: 'ok' },
+            ],
+            {},
+            [
+                [1, 1, true],
+                [1, 2, false],
+            ],
+            'done',
+        ],
+        [
+            'exhausted retries',
+            [
+                { ok: false, error: { type: 'retry_immediate', message: 'x' } },
+                { ok: false, error: { type: 'retry_immediate', message: 'x' } },
+            ],
+            { maxRetries: 1 },
+            [
+                [1, 1, true],
+                [1, 2, false],
+            ],
+            'RETRIES_EXHAUSTED',
+        ],
+        [
+            'retry_backoff over maxWaitMs',
+            [{ ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 5_000 } }],
+            { maxWaitMs: 1_000 },
+            [[1, 1, false]],
+            'MAX_WAIT_EXCEEDED',
+        ],
+        [
+            'backoff_global over maxWaitMs',
+            [{ ok: false, error: { type: 'backoff_global', message: 'x', retryAfterMs: 5_000 } }],
+            { maxWaitMs: 1_000 },
+            [[1, 1, false]],
+            'MAX_WAIT_EXCEEDED',
+        ],
+    ];
+
+    it.each(CASES)('reports willRetry for %s', async (_label, results, options, expected, final) => {
+        const { clock, limiter, attempts, finals } = track({
+            jobs: 1,
+            ...options,
+            processJob: (_job, { attempt }) => results[attempt - 1],
+        });
+        await clock.settle(limiter.start());
+        expect(attempts).toEqual(expected);
+        expect(finals).toEqual([[1, final, false]]);
+    });
+
+    it.each([
+        [
+            'during the lock (case 4c)',
+            50,
+            [
+                [1, 1, true],
+                [2, 1, true],
+                [1, 2, false],
+                [2, 2, false],
+            ],
+        ],
+        [
+            'after the unlock (case 4a)',
+            500,
+            [
+                [1, 1, true],
+                [1, 2, false],
+                [2, 1, true],
+                [2, 2, false],
+            ],
+        ],
+    ])('reports true for pre-lock backoff_global returning %s', async (_label, delayMs, expected) => {
+        const { clock, limiter, attempts } = track({
+            jobs: 2,
+            concurrency: 2,
+            processJob: async (job, { attempt }) => {
+                if (attempt > 1) {
+                    return { ok: true, data: 'ok' };
+                }
+                await sleep(clock, job.id === 1 ? 10 : delayMs);
+                return {
+                    ok: false,
+                    error: {
+                        type: 'backoff_global',
+                        message: '429',
+                        ...(job.id === 1 ? { retryAfterMs: 100 } : {}),
+                    },
+                };
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(attempts).toEqual(expected);
+        expect(result).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
+        expect(readLockState(limiter)?.status).toBe('unlocked');
+    });
+
+    it('reports false for probe failing past lock deadline', async () => {
+        const { clock, limiter, attempts, finals } = track({
+            jobs: 1,
+            concurrency: 1,
+            maxWaitMs: 1_000,
+            processJob: async (_job, { attempt }) => {
+                if (attempt === 1) {
+                    return { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 500 } };
+                }
+                await sleep(clock, 600);
+                return { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 10 } };
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(attempts).toEqual([
+            [1, 1, true],
+            [1, 2, false],
+        ]);
+        expect(finals).toEqual([[1, 'MAX_WAIT_EXCEEDED', false]]);
+        expect(result).toEqual({
+            ok: true,
+            data: { done: 0, failed: 0, released: 1, stoppedBy: 'max_wait_exceeded' },
+        });
+    });
+
+    it.each([
+        ['returns during stop', false],
+        ['is aborted by stop({ abort: true })', true],
+    ])('reports false for a retryable failure that %s', async (_label, abort) => {
+        const { clock, limiter, attempts, finals } = track({
+            jobs: 1,
+            processJob: (_job, { signal }) =>
+                new Promise<JobResult<string>>((resolve) => {
+                    function fail(): void {
+                        resolve({ ok: false, error: { type: 'retry_immediate', message: 'x' } });
+                    }
+                    signal.addEventListener('abort', fail);
+                    clock.setTimeout(fail, 1_000);
+                }),
+        });
+        const run = limiter.start();
+        await clock.advance(100);
+        void limiter.stop({ abort });
+        expect(await clock.settle(run)).toEqual({
+            ok: true,
+            data: { done: 0, failed: 0, released: 1, stoppedBy: 'stop' },
+        });
+        expect(attempts).toEqual([[1, 1, false]]);
+        expect(finals).toEqual([[1, 'STOPPED', false]]);
+    });
+
+    it('reports true in onAttempt, then releases without another attempt when run stops during onAttempt', async () => {
+        const events: string[] = [];
+        const { clock, limiter } = setup({
+            jobs: 1,
+            processJob: () => ({ ok: false, error: { type: 'retry_immediate', message: 'x' } }),
+            onAttempt: async (_job, _result, info) => {
+                events.push(`onAttempt ${info.attempt} willRetry ${info.willRetry}`);
+                void limiter.stop();
+                await sleep(clock, 50);
+            },
+            onJobDone: (_job, result, info) => {
+                events.push(`onJobDone ${result.status} willRetry ${info.willRetry}`);
+            },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(events).toEqual(['onAttempt 1 willRetry true', 'onJobDone released willRetry false']);
+        expect(result).toEqual({ ok: true, data: { done: 0, failed: 0, released: 1, stoppedBy: 'stop' } });
+    });
+
+    it('reports true in onAttempt for probe retry later released past lock deadline', async () => {
+        const { clock, limiter, attempts, finals } = track({
+            jobs: 1,
+            concurrency: 1,
+            maxWaitMs: 10_000,
+            processJob: (_job, { attempt }) =>
+                attempt === 1
+                    ? { ok: false, error: { type: 'backoff_global', message: '429', retryAfterMs: 1_000 } }
+                    : { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 9_500 } },
+        });
+        const result = await clock.settle(limiter.start());
+        expect(clock.now()).toBe(1_000);
+        expect(attempts).toEqual([
+            [1, 1, true],
+            [1, 2, true],
+        ]);
+        expect(finals).toEqual([[1, 'MAX_WAIT_EXCEEDED', false]]);
+        expect(result).toEqual({
+            ok: true,
+            data: { done: 0, failed: 0, released: 1, stoppedBy: 'max_wait_exceeded' },
+        });
+    });
+
+    it('reports false in onJobDone across done, failed, and released outcomes', async () => {
+        const infos: [number, string, number, boolean][] = [];
+        const { clock, limiter } = setup({
+            concurrency: 3,
+            buckets: [createTPM(100)],
+            fetchJob: fetchFrom([
+                { job: { id: 1 }, cost: { tokens: 10 } },
+                { job: { id: 2 }, cost: { tokens: 10 } },
+                { job: { id: 3 }, cost: { tokens: 10 } },
+                { job: { id: 4 }, cost: { tokens: 100 } },
+            ]),
+            processJob: (job): JobResult<string> => {
+                if (job.id === 1) {
+                    return { ok: true, data: 'ok' };
+                }
+                return job.id === 2
+                    ? { ok: false, error: { type: 'fatal', message: 'x' } }
+                    : { ok: false, error: { type: 'retry_backoff', message: 'x', retryAfterMs: 5_000 } };
+            },
+            onJobDone: (job, result, info) => {
+                infos.push([job.id, result.status, info.attempt, info.willRetry]);
+            },
+        });
+        const run = limiter.start();
+        // Job 3 awaits retry and job 4 awaits tokens when stop() runs.
+        await clock.advance(100);
+        await clock.settle(limiter.stop());
+        await run;
+        expect(infos.sort(([a], [b]) => a - b)).toEqual([
+            [1, 'done', 1, false],
+            [2, 'failed', 1, false],
+            [3, 'released', 1, false],
+            [4, 'released', 0, false],
+        ]);
     });
 });

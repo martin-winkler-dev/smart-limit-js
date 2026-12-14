@@ -7,7 +7,7 @@ import type { Awaitable, Result } from './types.js';
 // --- 1. Constants
 // -------------------------------------------------------------------
 
-/** Longest delay setTimeout supports before 32-bit overflow (2^31 - 1 ms). */
+/** Max `setTimeout` delay before 32-bit overflow (2^31 - 1 ms). */
 export const MAX_TIMER_MS = 2_147_483_647;
 
 // -------------------------------------------------------------------
@@ -24,7 +24,7 @@ export function isFiniteNonNegative(value: unknown): value is number {
     return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
-/** Returns shallow copy of cost or undefined if invalid. */
+/** Returns shallow copy of valid cost object, or `undefined` if invalid. */
 export function validateCost(value: unknown): Record<string, number> | undefined {
     if (!isObject(value) || Array.isArray(value)) {
         return undefined;
@@ -39,13 +39,7 @@ export function validateCost(value: unknown): Record<string, number> | undefined
     return cost;
 }
 
-/**
- * **Safely executes function**: catches throws and forwards async rejections.
- *
- * - returns Result instead of throwing
- * - does not await returned promises
- * - passes caught promise rejections to `onRejected`
- */
+/** Runs `fn`, returning `Result` instead of throwing; does not await promises, forwards rejections to `onRejected`. */
 export function callSafely<T>(fn: () => T, onRejected: (error: unknown) => void = () => {}): Result<T, unknown> {
     try {
         const data = fn();
@@ -58,7 +52,7 @@ export function callSafely<T>(fn: () => T, onRejected: (error: unknown) => void 
     }
 }
 
-/** Safely executes sync or async function returning Result, catching throws and rejections. */
+/** Awaits `fn` and returns `Result`, catching sync throws and async rejections. */
 export async function callSafelyAsync<T>(fn: () => Awaitable<T>): Promise<Result<T, unknown>> {
     try {
         return { ok: true, data: await fn() };

@@ -31,18 +31,18 @@ All three entry points share the same options, bucket engine, and error classifi
 ## How It Works
 
 1. **Pull (`fetchJob`):** Leases `{ job, cost? }` from an external store when a concurrency slot is free and buckets fit `{ requests: 1 }`.
-2. **Execute (`processJob`):** Runs the attempt with `{ attempt, signal }` (`attempt` starts at `1`), returning `{ ok: true, data, usage? }` or `{ ok: false, error }`.
-3. **Settle:** Buckets adjust capacity reservations to actual reported `usage`.
-4. **Complete (`onJobDone`):** Reports final resolution (`'done'`, `'failed'`, or `'released'`) once per leased job to update the external store.
+2. **Execute (`processJob`):** Runs one attempt with `{ attempt, signal }` (`attempt` starts at `1`), returning `{ ok: true, data, usage? }` or `{ ok: false, error }`.
+3. **Settle:** Buckets adjust reserved capacity to actual reported `usage`.
+4. **Complete (`onJobDone`):** Reports the final outcome (`'done'`, `'failed'`, or `'released'`) once per leased job.
 
-- **Passive counters:** Buckets calculate capacity: run now (`0`), wait `N` ms, or reject (`Infinity`).
-- **Demand-driven pulling:** Ready retries in the buffer dispatch before pulling new jobs. Because job-specific `cost` (e.g. tokens) is unknown until pulled, the limiter pre-checks `{ requests: 1 }`, slot availability, and `buffered < maxBufferSize` (default `concurrency`) before calling `fetchJob()` (one call in flight at a time). Once pulled, buckets reserve the full `{ requests: 1, ...cost }` before execution. When capacity is unavailable, a single wake-up timer is armed instead of polling.
+- **Passive counters:** Buckets report whether a job fits now (`0`), after a delay (`N` ms), after a capacity change (`WAIT_FOR_CHANGE`), or never (`Infinity`).
+- **Demand-driven pulling:** Ready retries in the buffer dispatch before pulling new jobs. Because job-specific `cost` (e.g. tokens) is unknown until pulled, the limiter pre-checks `{ requests: 1 }`, slot availability, and `buffered < maxBufferSize` (default `concurrency`) before calling `fetchJob()` (one call in flight at a time). Once pulled, buckets reserve `{ requests: 1, ...cost }` before execution. When capacity is unavailable, a single wake-up timer is armed instead of polling.
 - **Global lock & single probe:**
   - On `backoff_global` (e.g. HTTP 429, 503, network drop), the limiter locks all slots and pauses new starts.
-  - Once the backoff window elapses, the limiter dispatches exactly **one probe job** (`queue[0]`).
-  - **Unlocking:** Only a successful probe (`ok: true`) clears the lock and opens remaining slots.
-  - **Probe failure & rotation:** When a probe fails with a per-job error (`retry_backoff`, `retry_immediate`, or `fatal`), the failed job moves to the end of the queue (or settles if terminal) so a single broken request cannot monopolize the probe slot. The lock remains active, and the next eligible job probes alone. On another `backoff_global`, the probe remains at the front and awaits the new backoff duration.
-  - **Lock timeout (`maxWaitMs`):** If no probe succeeds within `maxWaitMs`, the run halts (`stoppedBy: 'max_wait_exceeded'`) and releases all buffered jobs (`status: 'released'`). If the next scheduled backoff or wake-up would exceed `maxWaitMs`, the run halts immediately without waiting. An in-flight probe is not aborted at the deadline: if it succeeds, the lock clears and the run continues. The lock persists across runs so the first job of the next `start()` probes alone (unless cleared via `start({ force: true })`).
+  - Once the backoff window elapses, the limiter dispatches exactly **one probe job** (the first ready buffered job).
+  - **Unlocking:** Only a successful probe (`ok: true`) clears the lock and reopens remaining slots.
+  - **Probe failure & rotation:** When a probe fails with a per-job error (`retry_backoff`, `retry_immediate`, or `fatal`), the job moves to the end of the buffer (or settles if terminal) so one broken request cannot monopolize the probe slot. The lock stays active, and the next eligible job probes alone. On another `backoff_global`, the probe stays at the front and awaits the new backoff.
+  - **Lock timeout (`maxWaitMs`):** If no probe succeeds within `maxWaitMs`, the run halts (`stoppedBy: 'max_wait_exceeded'`) and releases all buffered jobs (`status: 'released'`). If the next scheduled backoff or wake-up would exceed `maxWaitMs`, the run halts immediately. An in-flight probe is not aborted at the deadline: if it succeeds, the lock clears and the run continues. The lock persists across runs so the first job of the next `start()` probes alone (unless cleared via `start({ force: true })`).
 
 ## Quickstart
 
@@ -109,14 +109,14 @@ State resides in memory; the external store owns persistence and leasing:
 - **Sliding windows:** Built-in rate buckets enforce rolling windows: usage never exceeds `n` units within any rolling `perMs` window.
 - **Pacing requests:** `concurrency` caps simultaneous executions. At startup or after a lock clears, up to `concurrency` jobs start in parallel. A short sliding-window bucket such as `createSlidingWindow({ requests: 1, perMs: 200 })` eliminates bursts: since usage is booked on completion, each start waits `perMs` after the previous request finishes.
 - **Cost validation:** Each job defaults to `{ requests: 1, ...cost }` from `fetchJob`. Buckets read only their assigned unit key. Invalid costs fail with `INVALID_COST`; costs exceeding total bucket capacity fail with `COST_EXCEEDS_LIMIT`.
-- **Settlement:** When an attempt completes, actual `usage` merges over reserved cost per unit (`{ ...cost, ...usage }`, keeping reserved amounts for omitted units; invalid `usage` is ignored). If usage exceeds the limit, the window throttles subsequent starts until excess capacity rolls out -- even for jobs requiring 0 units.
+- **Settlement:** When an attempt completes, actual `usage` merges over reserved cost per unit (`{ ...cost, ...usage }`, keeping reserved amounts for omitted units; invalid `usage` is ignored). If usage exceeds the limit, the window throttles subsequent starts until excess capacity rolls out, even for jobs requiring 0 units.
 - **Settlement timestamp:** Usage is booked at completion and expires `perMs` after completion, not start. This matches provider accounting for long-running calls and avoids boundary 429s.
-- **In-flight credit:** When computing wait times, sliding windows credit in-flight reservations as pending capacity. If pending attempts cover the shortfall, the bucket returns `WAIT_FOR_CHANGE` instead of a static sleep timer, preventing spurious `maxWaitMs` halts on daily windows. The limiter also schedules a timed re-check for when settled usage expires and frees enough room alongside in-flight reservations; that re-check delay does not count toward `maxWaitMs`.
+- **In-flight credit:** When computing wait times, sliding windows count in-flight reservations as pending capacity. If in-flight attempts cover the shortfall, the bucket returns `WAIT_FOR_CHANGE` instead of a static delay, preventing false `maxWaitMs` halts on daily windows. The limiter also schedules a timed re-check for when settled usage expires and makes room alongside in-flight reservations; that re-check does not count toward `maxWaitMs`.
 - **In-flight reservations never expire:** A reservation counts toward the window from start until its attempt settles, even when the attempt runs longer than `perMs`. A `processJob` that never settles holds its reserved amount in every limiter sharing the bucket; set `timeoutMs` and honor `signal`.
 - **Startup offset:** The `used` option seeds prior usage (e.g. from logs):
   `createTPD(5_000_000, { used: [{ at: timestamp, amount: tokens }, ...] })` (`amount` defaults to `1`) or `{ used: 350_000 }` (booked on the first check).
-- **Shared buckets:** Passing the same bucket instance to multiple limiters enforces a shared quota. `createConcurrencyBucket(n)` coordinates global concurrency across limiters. Built-in buckets notify subscribed limiters in round-robin order, advancing the starting subscriber after each reservation so settle-freed capacity is shared fairly.
-- **Custom & event-driven buckets:** `createBucket({ getWaitMs(cost, now), reserve(cost, now), settle(reservation, actualCost, now), subscribe(onChange) })` defines custom buckets (all hooks optional). `getWaitMs` returns `0` (ready), `> 0` (wait ms), `Infinity` (exceeds limit), or `WAIT_FOR_CHANGE` (`-1`, exported from `'smart-limit'`) when blocked on external events; the limiter subscribes via `subscribe(onChange)` (which returns an unsubscribe function) and re-checks when notified. A custom bucket receives no timed re-check while returning `WAIT_FOR_CHANGE`, so it must notify via `subscribe` when capacity opens by time alone. Reservations across multiple buckets are atomic: capacity is reserved only when all buckets return `0`, and partial reservations roll back via `settle(reservation, {}, now)` if a later `reserve` throws.
+- **Shared buckets:** Passing the same bucket instance to multiple limiters enforces a shared quota. `createConcurrencyBucket(n)` coordinates global concurrency across limiters. Built-in buckets notify subscribed limiters in round-robin order, advancing the starting subscriber after each reservation so freed capacity is shared fairly.
+- **Custom & event-driven buckets:** `createBucket({ getWaitMs(cost, now), reserve(cost, now), settle(reservation, actualCost, now), subscribe(onChange) })` defines custom buckets (all hooks optional). `getWaitMs` returns `0` (ready), `> 0` (wait ms), `Infinity` (exceeds limit), or `WAIT_FOR_CHANGE` (`-1`, exported from `'smart-limit'`) when blocked on external events. Returning `WAIT_FOR_CHANGE` requires `subscribe(onChange)` (which returns an unsubscribe function); custom buckets get no timed re-check while returning `WAIT_FOR_CHANGE` and must notify via `subscribe` when capacity opens. Reservations across multiple buckets are atomic: capacity is reserved only when all buckets return `0`, and partial reservations roll back via `settle(reservation, {}, now)` if a later `reserve` throws.
 - **Configuration errors:** Buckets created with invalid options expose `configError` (e.g. `createLimiterError('INVALID_CONFIG', message)`), resolving `start()` with `INVALID_CONFIG` without throwing.
 
 ## Results and Errors
@@ -136,15 +136,15 @@ type JobError = {
 
 | Error `type` | Limiter Action | Semantics & Usage |
 |---|---|---|
-| `backoff_global` | Global lock & single probe | Locks all concurrency slots for `retryAfterMs` (used as given if `> 0`; else exponential backoff with a 1_000 ms floor, even if `retryDelayMs: 0`). Concurrent failures from the same in-flight wave only extend `lockUntil` if `retryAfterMs` is longer; stale failures from before an unlock re-queue without re-locking. Dispatches one probe job (`queue[0]`); only `ok: true` unlocks slots. Bounded by `maxWaitMs` (does not consume `maxRetries`). Intended exclusively for provider outages or rate limits (429, 503, network drop, attempt timeout). |
-| `retry_backoff` | Isolated delayed retry | Retries only that job after `retryAfterMs` (or exponential backoff; immediate if `retryDelayMs: 0`), up to `maxRetries`. Fails with `MAX_WAIT_EXCEEDED` if a single delay or the cumulative backoff delay of the job exceeds `maxWaitMs`. Other slots continue running. |
-| `retry_immediate` | Isolated immediate retry | Retries only that job immediately (`retryAt = 0`), up to `maxRetries`, without advancing its backoff exponent. Other slots continue running. |
+| `backoff_global` | Global lock & single probe | Locks all concurrency slots for `retryAfterMs` (used as given if `> 0`; else exponential backoff with a `1_000` ms floor, even if `retryDelayMs: 0`). Concurrent failures from the same in-flight wave only extend `lockUntil` if `retryAfterMs` is longer; stale failures from before an unlock re-queue without re-locking. Dispatches one probe job; only `ok: true` unlocks slots. Bounded by `maxWaitMs` (does not consume `maxRetries`). Use exclusively for provider outages or rate limits (429, 503, network drop, attempt timeout). |
+| `retry_backoff` | Isolated delayed retry | Retries only that job after `retryAfterMs` (or exponential backoff; immediate if `retryDelayMs: 0`), up to `maxRetries`. Fails with `MAX_WAIT_EXCEEDED` if a single delay or the job's cumulative backoff delay exceeds `maxWaitMs`. Other slots continue running. |
+| `retry_immediate` | Isolated immediate retry | Retries only that job immediately, up to `maxRetries`, without advancing its backoff exponent. Other slots continue running. |
 | `fatal` | Permanent failure | No retry. Job settles immediately; `onJobDone` receives `{ ok: false, status: 'failed', error }`. |
 
 ### Lifecycle Hooks
 
-- **`onAttempt(job, result, info)`:** Invoked after each attempt. Awaited before retries or `onJobDone`.
-- **`onJobDone(job, outcome, info)`:** Invoked once per leased job. `info` (`AttemptInfo: { attempt: number, cost: Cost, durationMs: number }`) reflects the final attempt (unstarted jobs receive `{ attempt: 0, cost: bookedCost, durationMs: 0 }`).
+- **`onAttempt(job, result, info)`:** Invoked after each attempt and awaited before retries or `onJobDone`. `info.willRetry` is `true` when the limiter re-queued the job for another attempt and `false` when this attempt ended the job. A job with `willRetry: true` can still be released without another attempt if the run stops (including by `maxWaitMs`) or the job is aborted before the retry starts.
+- **`onJobDone(job, outcome, info)`:** Invoked once per leased job. `info` (`AttemptInfo: { attempt: number, cost: Cost, durationMs: number, willRetry: boolean }`) reflects the final attempt (unstarted jobs receive `{ attempt: 0, cost: bookedCost, durationMs: 0, willRetry: false }`). `willRetry` is always `false` in `onJobDone`.
   - `{ ok: true, status: 'done', data }`: Job succeeded.
   - `{ ok: false, status: 'failed', error }`: Permanent failure (`FATAL`, `RETRIES_EXHAUSTED`, `MAX_WAIT_EXCEEDED`, `INVALID_COST`, `COST_EXCEEDS_LIMIT`). On attempt failures, `error.cause` holds the final `JobError`.
   - `{ ok: false, status: 'released', error }`: Job flushed on stop (`STOPPED`), lock/quota expiration (`MAX_WAIT_EXCEEDED`), or per-job queue abort (`ABORTED`, `cause: signal.reason`). When a `backoff_global` error directly exceeds `maxWaitMs`, `error.cause` holds that `JobError`.
@@ -204,11 +204,10 @@ function classifyError(err: any, signal: AbortSignal): JobError {
 }
 ```
 
-- **Map infrastructure outages to `backoff_global`:** Network loss, upstream gateway errors (502, 503, 504), and 429 rate limits must return `backoff_global`. Misclassifying them as `retry_backoff` causes the limiter to cycle through jobs individually, burning through retries during an outage instead of holding all slots in a single backoff.
-- **Map attempt timeouts to `backoff_global`:** Receiving no response before the per-attempt timeout elapses signals an outage, just like 429, 503, or a network drop. Mapped to `retry_backoff`, every job retries independently against the slow or hanging service, keeping its slot busy and burning through `maxRetries`. Mapped to `backoff_global`, all slots wait behind a single probe, `maxRetries` is not consumed, and `maxWaitMs` bounds the lock. Keep single-request errors scoped to that job: transient errors (408, 409, 425) stay `retry_backoff`, and permanent client errors (such as invalid input) return `fatal`.
-- **Avoid `backoff_global` for single-job errors:** Only a successful probe (`ok: true`) clears a global lock. Returning `backoff_global` for a request that fails deterministically keeps all slots locked until `maxWaitMs` is exceeded, then halts the run and releases all jobs. For timeouts, set the per-attempt timeout well above the slowest expected request so one slow or oversized request does not lock the run.
-- **Disable SDK retries:** Client SDKs should be configured with `maxRetries: 0` so the limiter controls every attempt, sliding window reservation, and timeout.
-- **Timeout mapping:** When the limiter's `timeoutMs` triggers, throwing or returning `fatal` automatically maps to `retry_backoff` with code `TIMEOUT` (retaining any reported `usage`). Explicit `ok: true` or non-fatal error returns take precedence, so `processJob` can catch the `TimeoutError` from `signal` and return `backoff_global` to treat the timeout as an outage.
+- **Map outages and attempt timeouts to `backoff_global`:** Network loss, gateway errors (502, 503, 504), rate limits (429), and attempt timeouts indicate a service-wide issue. Returning `backoff_global` holds all slots behind a single probe without consuming `maxRetries`, bounded by `maxWaitMs`. Misclassifying them as `retry_backoff` makes every job retry independently and burn through `maxRetries`. Keep single-request issues scoped to that job: transient errors (408, 409, 425) stay `retry_backoff`, and permanent client errors return `fatal`.
+- **Avoid `backoff_global` for single-job errors:** Only a successful probe (`ok: true`) clears a global lock. Returning `backoff_global` for a request that fails deterministically keeps all slots locked until `maxWaitMs` expires, then halts the run and releases all jobs. Set `timeoutMs` well above the slowest expected request so one slow request does not lock the run.
+- **Disable SDK retries:** Configure client SDKs with `maxRetries: 0` so the limiter controls every attempt, bucket reservation, and timeout.
+- **Default timeout mapping:** When `timeoutMs` fires, throwing or returning `fatal` maps to `retry_backoff` with code `TIMEOUT` (retaining any reported `usage`). Explicit `ok: true` or non-fatal returns take precedence, so `processJob` can catch `TimeoutError` from `signal` and return `backoff_global` instead.
 
 #### Usage of Failed Attempts
 
@@ -241,7 +240,7 @@ Over-reporting usage delays subsequent starts until the window rolls forward; un
 - Exceptions in callbacks (`processJob`, `fetchJob`, hooks, logger) never crash the process.
 - Throws or invalid returns in `fetchJob` (`FETCH_FAILED`) or in bucket `getWaitMs`, `reserve`, or `subscribe` (`BUCKET_FAILED`) halt new dispatches, release buffered jobs (`STOPPED`), await active attempts, and resolve the run with `{ ok: false, error }` (`lastStoppedBy: 'error'`).
 - Throws or async rejections in `bucket.settle` or `unsubscribe` log `BUCKET_FAILED` while execution continues.
-- A custom `clock` whose `now()` throws or returns a non-finite number, or whose `setTimeout()` throws when scheduling a wake-up or lock timer, halts the run the same way with `CLOCK_FAILED` (`clearTimeout()` throws and per-attempt timeout timer throws are ignored).
+- A custom `clock` whose `now()` throws or returns a non-finite number, or whose `setTimeout()` throws when scheduling a wake-up or lock timer, halts the run the same way with `CLOCK_FAILED` (throws from `clearTimeout()` and per-attempt timeout timers are ignored).
 - All errors are structured objects `{ code, message, cause? }` matching `ERROR_CODES`.
 
 ## Options
@@ -260,6 +259,7 @@ Over-reporting usage delays subsequent starts until the window rolls forward; un
 | `timeoutMs` | `0` (disabled) | `> 0` up to `2_147_483_647`, or `0`/`false`/`Infinity` | Per-attempt timeout. Aborts `signal` (`TimeoutError`). Slot stays occupied until promise settles; logs warning at `2 × timeoutMs` if stalled. |
 | `onAttempt` | `undefined` | `(job, result, info) => unknown` | Callback after each attempt. Awaited before next retry or completion. |
 | `onJobDone` | `undefined` | `(job, outcome, info) => unknown` | Callback invoked once per leased job with final resolution. |
+| `holdSlotUntilJobDone` | `false` | `boolean` | Keeps a job's concurrency slot occupied until `onJobDone` settles; see [holdSlotUntilJobDone](#holdslotuntiljobdone). Not available in `createQueue`. |
 | `clock` | System clock | `{ now, setTimeout, clearTimeout }` | Time source abstraction (e.g. `createFakeClock()` in tests). |
 | `log` | `undefined` | `(entry: LogEntry) => void` | Structured logger: `{ level: 'log' \| 'warn' \| 'error', message, code?, data? }`. |
 
@@ -283,10 +283,21 @@ When a run stops for `maxWaitMs` (`stoppedBy: 'max_wait_exceeded'`):
 - The global lock persists across runs; the first job of a subsequent run probes alone.
 - `wake()` does not auto-start after `max_wait_exceeded`; `start()` (or `start({ force: true })` to clear the lock) is required.
 
+### holdSlotUntilJobDone
+
+With `holdSlotUntilJobDone: true`, `onJobDone` work (e.g. writing results to a database) counts toward `concurrency`:
+
+- **Slot lifetime:** A job's final attempt keeps its slot until `onJobDone` settles (including that attempt's `onAttempt`); when the slot frees, the limiter re-checks immediately for work. Retried attempts (`willRetry: true`) release the slot when `processJob` returns.
+- **Active bound:** While a run is active (`getStatus().state` is `'running'`, `'locked'`, or `'probing'`), in-flight attempts plus active `onJobDone` calls never exceed `concurrency`, and together with buffered jobs never exceed `concurrency + maxBufferSize`. Buckets still settle when `processJob` returns; `getStatus().running` counts only attempts in flight.
+- **Dispatch failures:** `INVALID_COST` and `COST_EXCEEDS_LIMIT` jobs wait in the buffer like valid jobs (for a free slot, behind an earlier ready job that waits for bucket capacity, or while a global lock blocks dispatch) and take a free slot for `onJobDone` when dispatched. If the run stops first, they are released (`STOPPED` / `MAX_WAIT_EXCEEDED`).
+- **Stop & hangs:** Jobs released on stop (buffered jobs, pending retries, a job fetched while stopping, or unfetched `runAll` items) hold no slot. A stopping run starts no attempts. Hooks have no timeout, so a stalled `onJobDone` keeps its slot indefinitely (blocking everything at `concurrency: 1`).
+- **Global lock deadline:** Time spent in held hooks counts toward `maxWaitMs`. If all slots are held past the deadline, the run stops with `max_wait_exceeded` when a hook settles, unless the buffer is empty and the source is already exhausted (`runAll` knows this once all items are fetched; `fetchJob` only after returning `null`/`undefined`).
+- **Availability:** Supported by `createLimiter` and `runAll`; not available in `createQueue`.
+
 ## Lifecycle
 
-- **`start(options?: StartOptions)`:** Starts execution and returns `Result<RunSummary, LimiterError>`. Concludes when `fetchJob()` returns `null`/`undefined` (`stoppedBy: 'empty'`), or on `stop()` / `maxWaitMs`. `start({ force: true })` clears an active global lock before starting.
-- **`stop(options?: StopOptions)`:** Halts dispatch, flushes buffered jobs to `onJobDone` as `status: 'released'` (`code: 'STOPPED'`), awaits active attempts, and returns `Result<RunSummary, LimiterError>`. `stop({ abort: true })` aborts running attempts immediately via `signal` (`AbortError`).
+- **`start(options?: StartOptions)`:** Starts execution and resolves to `Result<RunSummary, LimiterError>`. Concludes when `fetchJob()` returns `null`/`undefined` (`stoppedBy: 'empty'`), or on `stop()` / `maxWaitMs`. `start({ force: true })` clears an active global lock before starting.
+- **`stop(options?: StopOptions)`:** Halts dispatch, flushes buffered jobs to `onJobDone` as `status: 'released'` (`code: 'STOPPED'`), awaits active attempts, and resolves to `Result<RunSummary, LimiterError>`. `stop({ abort: true })` aborts running attempts immediately via `signal` (`AbortError`).
   > [!IMPORTANT]
   > Awaiting `limiter.stop()` inside limiter callbacks (`onAttempt`, `onJobDone`, `processJob`) deadlocks because `stop()` waits for active callbacks to settle; use `void limiter.stop()` instead.
 - **`wake()`:** Signals that new jobs are available and returns `getStatus()`. If active, re-checks immediately. If idle, starts a run in the background when never started or last stopped by `'empty'` (unless a persisted lock exceeds `maxWaitMs`). After `'stop'`, `'max_wait_exceeded'`, or `'error'`, an explicit `start()` is required.
@@ -304,7 +315,7 @@ When a run stops for `maxWaitMs` (`stoppedBy: 'max_wait_exceeded'`):
 
 ## A Fixed List
 
-`runAll(items, options)` processes an array of `{ job, cost? }` items through an internal limiter and resolves in input order:
+`runAll(items, options)` processes an array of `{ job, cost? }` items through an internal limiter and resolves in input order (accepts all `LimiterOptions` except `fetchJob`, plus optional `signal`):
 
 ```ts
 import { runAll, createRPM } from 'smart-limit';
@@ -339,7 +350,7 @@ if (result.ok) {
 
 ## A Queue in Memory
 
-`createQueue(options)` provides an in-memory queue for callers awaiting individual results (accepts all `LimiterOptions` except `fetchJob` and `onJobDone`):
+`createQueue(options)` provides an in-memory queue for callers awaiting individual results (accepts all `LimiterOptions` except `fetchJob`, `onJobDone`, and `holdSlotUntilJobDone`):
 
 ```ts
 import { createQueue, createRPM, createTPM } from 'smart-limit';
@@ -365,7 +376,7 @@ async function generate(prompt: string, signal?: AbortSignal) {
 }
 ```
 
-- **Priority ordering:** Higher `priority` numbers run first (negatives allowed, default `0`). Equal priority runs FIFO. Priority governs dispatch into the limiter; retries maintain buffer order.
+- **Priority ordering:** Higher finite `priority` numbers run first (negatives allowed, default `0`). Equal priority runs FIFO. Priority governs dispatch into the limiter; retries keep buffer order.
 - **Unbounded buffer:** `maxBufferSize` defaults to `Infinity`. Retrying jobs never block free concurrency slots from accepting pending items.
 - **Global lock:** A `backoff_global` lock pauses all queue callers. Exactly one probe executes alone.
 - **Automatic execution:** Pushing starts the limiter automatically if idle (including after `stop()` or `max_wait_exceeded`). When empty, the run ends immediately.

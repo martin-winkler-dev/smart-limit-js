@@ -19,7 +19,7 @@ import { createFakeClock, type FakeClock } from '../../src/testing.js';
 
 const MAX_TIMER_MS = 2_147_483_647;
 
-/** In-memory source yielding jobs sequentially then null. */
+/** Yields numbered jobs sequentially, then null. */
 function source(count: number) {
     let next = 1;
     let fetches = 0;
@@ -34,7 +34,7 @@ function source(count: number) {
     };
 }
 
-/** Source yielding one entry then null. */
+/** Yields one job entry, then null. */
 function once(entry: FetchedJob<number>) {
     let isFetched = false;
     return (): FetchedJob<number> | null => {
@@ -50,7 +50,7 @@ function sleep(clock: Clock, ms: number) {
     return new Promise<void>((resolve) => clock.setTimeout(resolve, ms));
 }
 
-/** Fake clock tracking requested delay parameters. */
+/** Fake clock recording requested timeout delays. */
 function recordingClock(): { clock: Clock; fake: FakeClock; delays: number[] } {
     const fake = createFakeClock();
     const delays: number[] = [];
@@ -66,7 +66,7 @@ function recordingClock(): { clock: Clock; fake: FakeClock; delays: number[] } {
 }
 
 describe('stop() calls', () => {
-    it('void stop() from inside a callback stops the run without waiting for it', async () => {
+    it('stops run without deadlock when called unawaited inside callback', async () => {
         const clock = createFakeClock();
         const jobs = source(5);
         const statuses: [number, string][] = [];
@@ -96,7 +96,7 @@ describe('stop() calls', () => {
         expect(limiter.isIdle()).toBe(true);
     });
 
-    it('a callback of another limiter waits for the full run of the limiter it stops', async () => {
+    it('waits for full target run when awaited from another limiter callback', async () => {
         const clock = createFakeClock();
         const target = createLimiter<number, number>({
             clock,
@@ -126,7 +126,7 @@ describe('stop() calls', () => {
         expect(stopResult).toEqual(targetResult);
     });
 
-    it('resolves every stop() call with the same result, and stop() without a run right away', async () => {
+    it('resolves concurrent stop() calls identically and idle stop() immediately', async () => {
         const clock = createFakeClock();
         const limiter = createLimiter<number, number>({
             clock,
@@ -150,7 +150,7 @@ describe('stop() calls', () => {
 });
 
 describe('timers longer than setTimeout allows', () => {
-    it('re-arms a clamped timer until a retry_backoff wait above 2^31 - 1 ms has passed', async () => {
+    it('re-arms clamped timer for retry_backoff delays above 2^31 - 1 ms', async () => {
         const { clock, fake, delays } = recordingClock();
         const starts: number[] = [];
         const limiter = createLimiter<number, string>({
@@ -170,7 +170,7 @@ describe('timers longer than setTimeout allows', () => {
         expect(Math.max(...delays)).toBeLessThanOrEqual(MAX_TIMER_MS);
     });
 
-    it('re-arms a clamped lock timer until a backoff_global wait above 2^31 - 1 ms has passed', async () => {
+    it('re-arms clamped lock timer for backoff_global delays above 2^31 - 1 ms', async () => {
         const { clock, fake, delays } = recordingClock();
         const starts: number[] = [];
         const limiter = createLimiter<number, string>({
@@ -191,7 +191,7 @@ describe('timers longer than setTimeout allows', () => {
         expect(Math.max(...delays)).toBeLessThanOrEqual(MAX_TIMER_MS);
     });
 
-    it('rejects a timeoutMs that setTimeout would fire after 1 ms', async () => {
+    it('rejects timeoutMs exceeding 32-bit signed int limit', async () => {
         const result = await createLimiter({
             timeoutMs: 3_000_000_000,
             fetchJob: () => null,
@@ -206,7 +206,7 @@ describe('timers longer than setTimeout allows', () => {
 });
 
 describe('limiters sharing buckets', () => {
-    it('keeps the global lock per limiter: another limiter on the same buckets keeps running', async () => {
+    it('isolates global lock per limiter while sharing buckets', async () => {
         const clock = createFakeClock();
         const buckets = [createRPM(100), createConcurrencyBucket(2)];
         const startsA: [number, number][] = [];
@@ -246,7 +246,7 @@ describe('limiters sharing buckets', () => {
     });
 });
 
-describe('attempts that run longer than a sliding window', () => {
+describe('attempts outlasting a sliding window', () => {
     it.each([
         ['no wake()', undefined],
         ['wake() after the window passed', 1_500],
@@ -272,7 +272,7 @@ describe('attempts that run longer than a sliding window', () => {
         }
         const result = await clock.settle(run);
         expect(result).toEqual({ ok: true, data: { done: 3, failed: 0, released: 0, stoppedBy: 'empty' } });
-        // Both requests are booked at 5,000; a start before 6,000 would put three requests into one window.
+        // Both booked at t=5000; starting before t=6000 would exceed 2 req/s.
         expect(starts).toEqual([
             [1, 0],
             [2, 0],
@@ -280,7 +280,7 @@ describe('attempts that run longer than a sliding window', () => {
         ]);
     });
 
-    it('starts a job waiting on a shared window when the long attempt of another limiter settles below its estimate', async () => {
+    it('unblocks peer limiter when long attempt settles below estimate', async () => {
         const clock = createFakeClock();
         const shared = createSlidingWindow({ tokens: 100, perMs: 1_000 });
         const starts: [string, number][] = [];
@@ -305,20 +305,20 @@ describe('attempts that run longer than a sliding window', () => {
         });
         const runs = Promise.all([a.start(), b.start()]);
         await clock.advance(1_500);
-        // The reservation of a is older than the window: a re-check must not let b start.
+        // Reservation from a is older than window; wake must not unblock b.
         b.wake();
         await clock.advance(28_499);
         expect(starts).toEqual([['a', 0]]);
         expect(b.getStatus()).toMatchObject({ state: 'running', buffered: 1 });
         await clock.settle(runs);
-        // a held 100 until it settled with 10: the 90 of b fit at once.
+        // a settled 100 -> 10, freeing 90 for b immediately.
         expect(starts).toEqual([
             ['a', 0],
             ['b', 30_000],
         ]);
     });
 
-    it('starts a waiting job when a settled booking expires while a long attempt is still in flight', async () => {
+    it('starts waiting job when settled booking expires during a long in-flight attempt', async () => {
         const clock = createFakeClock();
         const starts: [string, number][] = [];
         const entries = [
@@ -339,7 +339,7 @@ describe('attempts that run longer than a sliding window', () => {
         });
         const result = await clock.settle(limiter.start());
         expect(result).toEqual({ ok: true, data: { done: 3, failed: 0, released: 0, stoppedBy: 'empty' } });
-        // 'short' is booked at 100 and leaves the window at 1,100; no settle happens until 10,000.
+        // 'short' settles at t=100 and expires at t=1100 while 'long' runs until t=10000.
         expect(starts).toEqual([
             ['long', 0],
             ['short', 0],
@@ -347,7 +347,7 @@ describe('attempts that run longer than a sliding window', () => {
         ]);
     });
 
-    it('does not let a hung attempt of another limiter block capacity that expired bookings free', async () => {
+    it('reclaims expired capacity despite another limiter holding a hung attempt', async () => {
         const clock = createFakeClock();
         const shared = createSlidingWindow({ tokens: 100, perMs: 1_000 });
         const hung = createLimiter<number, number>({
@@ -373,14 +373,14 @@ describe('attempts that run longer than a sliding window', () => {
         void hung.start();
         const result = await clock.settle(limiter.start());
         expect(result).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
-        // 60 stay reserved by the hung attempt; the 40 of job 1 leave the window at 1,000.
+        // 60 stay held by hung attempt; job 1's 40 expire at t=1000.
         expect(starts).toEqual([
             [1, 0],
             [2, 1_000],
         ]);
     });
 
-    it('does not count the re-check delay toward maxWaitMs: an in-flight attempt may free capacity earlier', async () => {
+    it('excludes recheckMs from maxWaitMs when in-flight attempt may free capacity', async () => {
         const clock = createFakeClock();
         const starts: [string, number][] = [];
         const entries = [
@@ -414,8 +414,8 @@ describe('attempts that run longer than a sliding window', () => {
     });
 });
 
-describe('wake() around a run that stops by itself', () => {
-    it('ignores wake() while the run is stopping and after it ended with max_wait_exceeded; start() resumes', async () => {
+describe('wake() around self-stopping runs', () => {
+    it('ignores wake() while stopping or after max_wait_exceeded; start() resumes', async () => {
         const clock = createFakeClock();
         const jobs = source(3);
         const limiter = createLimiter<number, number>({
@@ -443,7 +443,7 @@ describe('wake() around a run that stops by itself', () => {
         });
         expect(limiter.isIdle()).toBe(true);
 
-        // wake() does not re-lease jobs after max_wait_exceeded.
+        // wake() stays ignored after max_wait_exceeded.
         await clock.advance(60_000);
         expect(limiter.wake()).toEqual({
             state: 'idle',
@@ -453,7 +453,6 @@ describe('wake() around a run that stops by itself', () => {
             lastStoppedBy: 'max_wait_exceeded',
         });
         expect(jobs.fetches).toBe(1);
-        // Explicit start() resumes processing.
         const resumed = limiter.start();
         expect(jobs.fetches).toBe(2);
         expect(limiter.wake().state).toBe('running');
@@ -463,7 +462,7 @@ describe('wake() around a run that stops by itself', () => {
 });
 
 describe('runAll when the run fails', () => {
-    it('returns the run error with the outcomes of the finished items and the others released', async () => {
+    it('returns run error alongside completed and released item outcomes', async () => {
         const clock = createFakeClock();
         let checks = 0;
         const failing = createBucket({
@@ -500,7 +499,7 @@ describe('runAll when the run fails', () => {
 });
 
 describe('stale stragglers with a real-world clock', () => {
-    it('requeues a backoff_global straggler after unlock without re-locking or stopping the run', async () => {
+    it('requeues stale backoff_global straggler after unlock without re-locking', async () => {
         // Non-zero base timestamp ensures straggler is not compared against lockedSince=0.
         const clock = createFakeClock(1_700_000_000_000);
         const t0 = clock.now();
@@ -517,7 +516,7 @@ describe('stale stragglers with a real-world clock', () => {
                     return { ok: false, error: { type: 'backoff_global', message: '503', retryAfterMs: 1_000 } };
                 }
                 if (job === 2 && attempt === 1) {
-                    // Attempt started before lock fails after unlock: stale straggler.
+                    // Started before lock, fails after unlock (stale straggler).
                     await sleep(clock, 5_000);
                     return { ok: false, error: { type: 'backoff_global', message: '503', retryAfterMs: 60_000 } };
                 }
@@ -537,7 +536,7 @@ describe('stale stragglers with a real-world clock', () => {
     });
 });
 
-describe('a clock whose clearTimeout does nothing', () => {
+describe('clock with no-op clearTimeout', () => {
     it('ignores timers that fire after the run has ended', async () => {
         const fake = createFakeClock();
         const clock: Clock = { now: () => fake.now(), setTimeout: fake.setTimeout, clearTimeout: () => {} };
@@ -585,7 +584,7 @@ describe('exact limits', () => {
         expect(codes).toEqual(['RETRIES_EXHAUSTED']);
     });
 
-    it('a concurrent backoff_global with a longer retryAfterMs pushes the probe back', async () => {
+    it('extends probe delay when concurrent backoff_global requests longer retryAfterMs', async () => {
         const clock = createFakeClock();
         const starts: [number, number][] = [];
         const limiter = createLimiter<number, number>({
@@ -613,7 +612,7 @@ describe('exact limits', () => {
         ]);
     });
 
-    it('gives every run its own maxWaitMs budget for a lock that is still on', async () => {
+    it('grants each run a fresh maxWaitMs budget for a persisted lock', async () => {
         const clock = createFakeClock();
         let failUntil = 16_000;
         const starts: number[] = [];
@@ -644,7 +643,7 @@ describe('exact limits', () => {
 });
 
 describe('no stall while locked', () => {
-    it('wakes at the earliest retryAt when the probe candidate can never fit and the buffer is full', async () => {
+    it('wakes at earliest retryAt when probe candidate exceeds limit and buffer is full', async () => {
         const clock = createFakeClock();
         let isClosed = false;
         // Job 2 cost exceeds limit post-attempt, disqualifying it as probe candidate.
@@ -696,7 +695,7 @@ describe('no stall while locked', () => {
     });
 });
 
-/** Executes fn and collects unhandled rejections across macrotask turn. */
+/** Runs fn and collects unhandled rejections across a macrotask turn. */
 async function collectUnhandledRejections(fn: () => Promise<unknown>): Promise<unknown[]> {
     const seen: unknown[] = [];
     function onRejection(reason: unknown): void {
@@ -712,8 +711,8 @@ async function collectUnhandledRejections(fn: () => Promise<unknown>): Promise<u
     return seen;
 }
 
-describe('async callbacks that reject', () => {
-    it('an async log that rejects causes no unhandled rejection and does not affect the run', async () => {
+describe('rejecting async callbacks', () => {
+    it('swallows async log rejection without unhandled rejection or run failure', async () => {
         let calls = 0;
         const clock = createFakeClock();
         const limiter = createLimiter<number, string>({
@@ -734,7 +733,7 @@ describe('async callbacks that reject', () => {
         expect(result).toEqual({ ok: true, data: { done: 2, failed: 0, released: 0, stoppedBy: 'empty' } });
     });
 
-    it('an async settle or unsubscribe that rejects is logged as BUCKET_FAILED, not unhandled', async () => {
+    it('logs async settle/unsubscribe rejections as BUCKET_FAILED without unhandled rejection', async () => {
         const failures: [string, string][] = [];
         const settleRejects = createBucket({
             settle: async () => {
@@ -771,7 +770,7 @@ describe('async callbacks that reject', () => {
         ]);
     });
 
-    it('an async subscribe that rejects fails the run with BUCKET_FAILED, not unhandled', async () => {
+    it('fails run with BUCKET_FAILED on async subscribe rejection without unhandled rejection', async () => {
         const subscribeRejects = createBucket({
             subscribe: (async () => {
                 throw new Error('subscribe: redis down');
@@ -792,7 +791,7 @@ describe('async callbacks that reject', () => {
         expect(result).toMatchObject({ ok: false, error: { code: 'BUCKET_FAILED' } });
     });
 
-    it('a listener of a concurrency bucket that rejects causes no unhandled rejection', async () => {
+    it('swallows rejecting concurrency bucket listener without unhandled rejection', async () => {
         const bucket = createConcurrencyBucket(1);
         bucket.subscribe?.(async () => {
             throw new Error('listener down');
@@ -804,7 +803,7 @@ describe('async callbacks that reject', () => {
     });
 });
 
-describe('fetched entries that throw while read', () => {
+describe('hostile fetched entries', () => {
     function hostileEntries(): [string, unknown][] {
         const revoked = Proxy.revocable({ job: 1 }, {});
         revoked.revoke();
@@ -821,7 +820,7 @@ describe('fetched entries that throw while read', () => {
     }
 
     for (const [name, entry] of hostileEntries()) {
-        it(`fails the run with FETCH_FAILED for ${name}, without an unhandled rejection or a hang`, async () => {
+        it(`fails with FETCH_FAILED for ${name} without hanging or unhandled rejection`, async () => {
             const clock = createFakeClock();
             let fetches = 0;
             const limiter = createLimiter<number, string>({
@@ -840,8 +839,8 @@ describe('fetched entries that throw while read', () => {
     }
 });
 
-describe('a clock that fails', () => {
-    /** Fake clock whose methods can be broken one by one while a run is active. */
+describe('failing clock', () => {
+    /** Fake clock whose methods can be toggled to fail mid-run. */
     function breakableClock() {
         const fake = createFakeClock();
         const broken: { now?: () => number; setTimeout?: boolean; clearTimeout?: boolean } = {};
@@ -872,7 +871,7 @@ describe('a clock that fails', () => {
         ['returns NaN', () => Number.NaN, Number.NaN],
         ['returns Infinity', () => Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY],
         ['returns a non-number', () => '5' as never, '5'],
-    ])('resolves start() with CLOCK_FAILED when now() %s, without fetching a job', async (_name, now, cause) => {
+    ])('fails start() with CLOCK_FAILED when now() %s without fetching', async (_name, now, cause) => {
         const { fake, broken, clock } = breakableClock();
         broken.now = now;
         const outcomes: [number, string][] = [];
@@ -890,11 +889,10 @@ describe('a clock that fails', () => {
         });
         expect(unhandled).toEqual([]);
         expect(result).toEqual({ ok: false, error: { code: 'CLOCK_FAILED', message: expect.any(String), cause } });
-        // No job is leased with a clock that gives no time.
         expect(outcomes).toEqual([]);
         expect(limiter.getStatus()).toMatchObject({ state: 'idle', lastStoppedBy: 'error' });
 
-        // The limiter works again once the clock does.
+        // Recovers once clock is restored.
         broken.now = undefined;
         expect(await fake.settle(limiter.start())).toEqual({
             ok: true,
@@ -902,7 +900,7 @@ describe('a clock that fails', () => {
         });
     });
 
-    it('reports CLOCK_FAILED, not max_wait_exceeded, when now() fails while the limiter is locked', async () => {
+    it('reports CLOCK_FAILED instead of max_wait_exceeded when now() fails while locked', async () => {
         const { fake, broken, clock } = breakableClock();
         let calls = 0;
         const limiter = createLimiter<number, number>({
@@ -915,13 +913,13 @@ describe('a clock that fails', () => {
                     ? { ok: false, error: { type: 'backoff_global', message: 'down', retryAfterMs: 5_000 } }
                     : { ok: true, data: job },
         });
-        // Locks the limiter until 5,000; the lock outlasts the run, which hands back job 1.
+        // Lock lasts until t=5000, outlasting run.
         expect(await fake.settle(limiter.start())).toEqual({
             ok: true,
             data: { done: 0, failed: 0, released: 1, stoppedBy: 'max_wait_exceeded' },
         });
         await fake.advance(10_000);
-        // The lock has passed, but the last valid time still lies inside it.
+        // Lock expired, but last valid clock reading is still inside it.
         broken.now = throwingNow;
         expect(await fake.settle(limiter.start())).toMatchObject({ ok: false, error: { code: 'CLOCK_FAILED' } });
         broken.now = undefined;
@@ -931,7 +929,7 @@ describe('a clock that fails', () => {
         });
     });
 
-    it('ends the run when now() starts to throw while attempts are in flight: attempts finish and free their bucket slots', async () => {
+    it('ends run with CLOCK_FAILED when now() throws mid-flight; attempts finish and free bucket slots', async () => {
         const { fake, broken, clock } = breakableClock();
         const shared = createConcurrencyBucket(2);
         const window = createSlidingWindow({ tokens: 100, perMs: 1_000 });
@@ -975,10 +973,10 @@ describe('a clock that fails', () => {
             [2, 'done'],
         ]);
         expect(jobs.fetches).toBe(2);
-        // Reported once, although every later clock read fails as well.
+        // Logged once despite repeated clock read failures.
         expect(logs).toEqual(['CLOCK_FAILED']);
         expect(limiter.isIdle()).toBe(true);
-        // No leaked reservation: another limiter can use both slots and the settled window.
+        // Verify no leaked reservations in shared buckets.
         expect(shared.getWaitMs({ requests: 1 }, 0)).toBe(0);
         const second = shared.reserve({ requests: 1 }, 0);
         expect(shared.getWaitMs({ requests: 1 }, 0)).toBe(0);
@@ -986,7 +984,7 @@ describe('a clock that fails', () => {
         expect(window.getWaitMs({ tokens: 1 }, 10_000)).toBe(0);
     });
 
-    it('fails the run instead of hanging when setTimeout throws for a wake-up timer', async () => {
+    it('fails with CLOCK_FAILED when setTimeout throws for wake-up timer', async () => {
         const { fake, broken, clock } = breakableClock();
         broken.setTimeout = true;
         const started: number[] = [];
@@ -1009,7 +1007,7 @@ describe('a clock that fails', () => {
         expect(limiter.isIdle()).toBe(true);
     });
 
-    it('finishes the run when only clearTimeout throws', async () => {
+    it('completes run when only clearTimeout throws', async () => {
         const { fake, broken, clock } = breakableClock();
         broken.clearTimeout = true;
         const limiter = createLimiter<number, number>({
@@ -1028,7 +1026,7 @@ describe('a clock that fails', () => {
         });
     });
 
-    it('resolves every push of a queue with CLOCK_FAILED instead of rejecting or hanging', async () => {
+    it('resolves queued pushes with CLOCK_FAILED instead of rejecting or hanging', async () => {
         const { fake, broken, clock } = breakableClock();
         broken.now = throwingNow;
         const queue = createQueue<number, number>({

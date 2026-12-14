@@ -113,8 +113,14 @@ export type JobOutcome<D> =
     | { ok: true; status: 'done'; data: D }
     | { ok: false; status: 'failed' | 'released'; error: LimiterError };
 
-/** Metrics for a single job attempt including settled cost and duration. */
-export type AttemptInfo = { attempt: number; cost: Cost; durationMs: number };
+/**
+ * **Metrics for single job attempt**: settled cost, duration, and retry decision.
+ *
+ * - `willRetry`: `true` when re-queued for another attempt (retry or global backoff); `false` when attempt ends job
+ * - `willRetry`: always `false` in `onJobDone`
+ * - job with `willRetry: true` can still be released without another attempt if run stops or job is aborted later
+ */
+export type AttemptInfo = { attempt: number; cost: Cost; durationMs: number; willRetry: boolean };
 
 /** Limiter log severity level. */
 export type LogLevel = 'log' | 'warn' | 'error';
@@ -141,7 +147,7 @@ export type LimiterState = 'idle' | 'running' | 'locked' | 'probing' | 'stopping
 export type LimiterStatus = {
     /** Current lifecycle state. */
     state: LimiterState;
-    /** ProcessJob attempts currently in flight. */
+    /** Active `processJob` attempts in flight. */
     running: number;
     /** Jobs waiting in internal buffer (to run or retry). */
     buffered: number;
@@ -177,6 +183,8 @@ export type LimiterOptions<J, D> = {
     onAttempt?: (job: J, result: JobResult<D>, info: AttemptInfo) => unknown;
     /** Callback invoked once per job with final outcome. */
     onJobDone?: (job: J, result: JobOutcome<D>, info: AttemptInfo) => unknown;
+    /** Hold job's concurrency slot until onJobDone settles; default false. */
+    holdSlotUntilJobDone?: boolean;
     /** Logger callback for limiter events. */
     log?: (entry: LogEntry) => void;
     /** Custom clock for testing or time mocking. */
@@ -229,7 +237,7 @@ export type Limiter = {
 };
 
 /** Configuration options for createQueue. */
-export type QueueOptions<J, D> = Omit<LimiterOptions<J, D>, 'fetchJob' | 'onJobDone'>;
+export type QueueOptions<J, D> = Omit<LimiterOptions<J, D>, 'fetchJob' | 'onJobDone' | 'holdSlotUntilJobDone'>;
 
 /** Per-job options for queue push. */
 export type PushOptions = {
@@ -240,7 +248,7 @@ export type PushOptions = {
     /**
      * **Order among waiting jobs**: higher first, default `0`, push order among equal values.
      *
-     * - finite number, negatives allowed; else push fails with `INVALID_CONFIG`
+     * - finite number, negatives allowed; otherwise push fails with `INVALID_CONFIG`
      * - applies only until limiter fetches job; fetched jobs and retries keep their place
      */
     priority?: number;
